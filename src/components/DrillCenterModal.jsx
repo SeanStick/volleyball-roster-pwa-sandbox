@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   X,
   Search,
@@ -14,34 +14,47 @@ import {
   Users,
   Bookmark,
   BookmarkCheck,
-  Play,
-  ArrowRight,
   ArrowLeft,
   CheckCircle2,
   ListOrdered,
-  Plus,
   Trash2,
-  Printer,
   ChevronRight,
-  SlidersHorizontal,
-  Dumbbell
+  ChevronLeft,
+  Dumbbell,
+  Star
 } from 'lucide-react';
-import { DRILL_CATEGORIES, VOLLEYBALL_DRILLS } from '../services/drillsData';
+import {
+  DRILL_CATEGORIES,
+  VOLLEYBALL_DRILLS,
+  drillStorage
+} from '../services/drillsData';
 import DrillAnimationPlayer from './DrillAnimationPlayer';
+import '../styles/drills.css';
 
 export default function DrillCenterModal({ isOpen, onClose }) {
   const [activeCategory, setActiveCategory] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [difficultyFilter, setDifficultyFilter] = useState('all');
-  const [selectedDrill, setSelectedDrill] = useState(null);
-  const [practicePlan, setPracticePlan] = useState([]); // List of drill IDs
+  const [selectedDrillId, setSelectedDrillId] = useState(null);
+  const [syncedPhaseIndex, setSyncedPhaseIndex] = useState(0);
+  const [practicePlan, setPracticePlan] = useState(() => drillStorage.getPracticePlan());
+  const [favoriteIds, setFavoriteIds] = useState(() => drillStorage.getFavorites());
   const [isPlanDrawerOpen, setIsPlanDrawerOpen] = useState(false);
 
-  // Filtered drills
+  useEffect(() => {
+    drillStorage.savePracticePlan(practicePlan);
+  }, [practicePlan]);
+
+  useEffect(() => {
+    drillStorage.saveFavorites(favoriteIds);
+  }, [favoriteIds]);
+
   const filteredDrills = useMemo(() => {
     return VOLLEYBALL_DRILLS.filter((d) => {
       const matchesCat = activeCategory === 'all' || d.category === activeCategory;
-      const matchesDiff = difficultyFilter === 'all' || d.difficulty.toLowerCase() === difficultyFilter.toLowerCase();
+      const matchesDiff =
+        difficultyFilter === 'all' ||
+        d.difficulty.toLowerCase() === difficultyFilter.toLowerCase();
       const q = searchTerm.toLowerCase().trim();
       const matchesSearch =
         !q ||
@@ -54,29 +67,63 @@ export default function DrillCenterModal({ isOpen, onClose }) {
     });
   }, [activeCategory, difficultyFilter, searchTerm]);
 
+  const selectedDrill = useMemo(
+    () => VOLLEYBALL_DRILLS.find((d) => d.id === selectedDrillId) || null,
+    [selectedDrillId]
+  );
+
+  const selectedIdx = useMemo(
+    () => (selectedDrill ? filteredDrills.findIndex((d) => d.id === selectedDrill.id) : -1),
+    [filteredDrills, selectedDrill]
+  );
+
+  useEffect(() => {
+    setSyncedPhaseIndex(0);
+  }, [selectedDrillId]);
+
   if (!isOpen) return null;
 
-  // Toggle drill in practice plan
+  const isDrillInPlan = (drillId) => practicePlan.some((item) => item.id === drillId);
+
   const handleTogglePlan = (drillId, e) => {
     if (e) e.stopPropagation();
     setPracticePlan((prev) =>
+      prev.some((item) => item.id === drillId)
+        ? prev.filter((item) => item.id !== drillId)
+        : [...prev, { id: drillId, customMinutes: null }]
+    );
+  };
+
+  const handleToggleFavorite = (drillId, e) => {
+    if (e) e.stopPropagation();
+    setFavoriteIds((prev) =>
       prev.includes(drillId) ? prev.filter((id) => id !== drillId) : [...prev, drillId]
     );
   };
 
-  const planDrills = VOLLEYBALL_DRILLS.filter((d) => practicePlan.includes(d.id));
-  const totalPlanMinutes = planDrills.reduce((sum, d) => sum + (d.durationMinutes || 15), 0);
+  const planDrills = practicePlan
+    .map((item) => VOLLEYBALL_DRILLS.find((d) => d.id === item.id))
+    .filter(Boolean);
+  const totalPlanMinutes = planDrills.reduce((sum, d) => sum + (d.durationMinutes || 12), 0);
 
   const getCategoryIcon = (iconName) => {
     switch (iconName) {
-      case 'Flame': return <Flame size={16} />;
-      case 'Target': return <Target size={16} />;
-      case 'Shield': return <Shield size={16} />;
-      case 'Layers': return <Layers size={16} />;
-      case 'Zap': return <Zap size={16} />;
-      case 'ShieldAlert': return <ShieldAlert size={16} />;
-      case 'Trophy': return <Trophy size={16} />;
-      default: return <Sparkles size={16} />;
+      case 'Flame':
+        return <Flame size={15} />;
+      case 'Target':
+        return <Target size={15} />;
+      case 'Shield':
+        return <Shield size={15} />;
+      case 'Layers':
+        return <Layers size={15} />;
+      case 'Zap':
+        return <Zap size={15} />;
+      case 'ShieldAlert':
+        return <ShieldAlert size={15} />;
+      case 'Trophy':
+        return <Trophy size={15} />;
+      default:
+        return <Sparkles size={15} />;
     }
   };
 
@@ -97,30 +144,28 @@ export default function DrillCenterModal({ isOpen, onClose }) {
         onClick={(e) => e.stopPropagation()}
         style={{
           width: '100%',
-          maxWidth: '850px',
+          maxWidth: '960px',
           maxHeight: '94dvh',
           background: 'linear-gradient(180deg, #131d36 0%, #090e1a 100%)',
           border: '1.5px solid rgba(59, 130, 246, 0.45)',
-          borderRadius: '24px',
-          padding: '0',
+          borderRadius: '22px',
+          padding: 0,
           overflow: 'hidden',
           display: 'flex',
           flexDirection: 'column',
-          boxShadow: '0 25px 60px rgba(0, 0, 0, 0.85), 0 0 35px rgba(59, 130, 246, 0.25)',
-          animation: 'slideUp 0.25s cubic-bezier(0.16, 1, 0.3, 1)'
+          boxShadow: '0 25px 60px rgba(0, 0, 0, 0.85)'
         }}
       >
-        {/* =========================================================================
-            TOP HEADER
-           ========================================================================= */}
+        {/* TOP HEADER */}
         <div
           style={{
-            padding: '0.9rem 1.25rem',
+            padding: '0.85rem 1.15rem',
             background: 'linear-gradient(90deg, rgba(59, 130, 246, 0.25), rgba(168, 85, 247, 0.3))',
             borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
+            gap: '0.5rem',
             flexShrink: 0
           }}
         >
@@ -134,35 +179,38 @@ export default function DrillCenterModal({ isOpen, onClose }) {
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                color: '#ffffff',
-                boxShadow: '0 4px 15px rgba(59, 130, 246, 0.4)'
+                color: '#ffffff'
               }}
             >
-              <Dumbbell size={22} />
+              <Dumbbell size={20} />
             </div>
             <div>
-              <h3 style={{ fontSize: '1.1rem', fontWeight: 900, color: '#f8fafc', margin: 0 }}>
-                Volleyball Drill Lab & Practice Hub
+              <h3 style={{ fontSize: '1.05rem', fontWeight: 900, color: '#f8fafc', margin: 0 }}>
+                Volleyball Drill Lab ({VOLLEYBALL_DRILLS.length} Drills)
               </h3>
-              <p style={{ fontSize: '0.74rem', color: '#93c5fd', margin: 0, fontWeight: 700 }}>
-                Interactive 2D animations, coaching cues & practice plan builder
+              <p style={{ fontSize: '0.73rem', color: '#93c5fd', margin: 0, fontWeight: 700 }}>
+                iPad-ready 2D court animations &amp; step-by-step execution
               </p>
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            {/* Practice Plan Pill Trigger */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
             <button
               type="button"
               onClick={() => setIsPlanDrawerOpen(!isPlanDrawerOpen)}
               style={{
-                background: practicePlan.length > 0
-                  ? 'linear-gradient(135deg, rgba(16, 185, 129, 0.3), rgba(5, 150, 105, 0.4))'
-                  : 'rgba(255, 255, 255, 0.05)',
-                border: practicePlan.length > 0 ? '1.5px solid #10b981' : '1px solid rgba(255, 255, 255, 0.1)',
+                minHeight: '36px',
+                background:
+                  planDrills.length > 0
+                    ? 'linear-gradient(135deg, rgba(16, 185, 129, 0.3), rgba(5, 150, 105, 0.4))'
+                    : 'rgba(255, 255, 255, 0.06)',
+                border:
+                  planDrills.length > 0
+                    ? '1.5px solid #10b981'
+                    : '1px solid rgba(255, 255, 255, 0.12)',
                 borderRadius: '999px',
                 padding: '0.3rem 0.75rem',
-                color: practicePlan.length > 0 ? '#a7f3d0' : '#cbd5e1',
+                color: planDrills.length > 0 ? '#a7f3d0' : '#cbd5e1',
                 fontSize: '0.76rem',
                 fontWeight: 800,
                 display: 'flex',
@@ -170,20 +218,20 @@ export default function DrillCenterModal({ isOpen, onClose }) {
                 gap: '0.35rem',
                 cursor: 'pointer'
               }}
-              title="View your saved Practice Plan"
             >
-              <ListOrdered size={14} color={practicePlan.length > 0 ? '#34d399' : '#94a3b8'} />
-              <span>Practice Plan ({practicePlan.length})</span>
+              <ListOrdered size={14} color={planDrills.length > 0 ? '#34d399' : '#94a3b8'} />
+              <span>Plan ({planDrills.length})</span>
             </button>
 
             <button
+              type="button"
               onClick={onClose}
               style={{
                 background: 'rgba(255, 255, 255, 0.08)',
                 border: 'none',
                 borderRadius: '50%',
-                width: '32px',
-                height: '32px',
+                width: '36px',
+                height: '36px',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
@@ -191,20 +239,18 @@ export default function DrillCenterModal({ isOpen, onClose }) {
                 cursor: 'pointer'
               }}
             >
-              <X size={16} />
+              <X size={17} />
             </button>
           </div>
         </div>
 
-        {/* =========================================================================
-            CATEGORY HORIZONTAL TABS
-           ========================================================================= */}
+        {/* CATEGORY HORIZONTAL TABS */}
         {!selectedDrill && (
           <div
             style={{
               display: 'flex',
               gap: '0.4rem',
-              padding: '0.5rem 1rem',
+              padding: '0.55rem 1rem',
               background: 'rgba(15, 23, 42, 0.85)',
               borderBottom: '1px solid rgba(255, 255, 255, 0.06)',
               overflowX: 'auto',
@@ -214,208 +260,206 @@ export default function DrillCenterModal({ isOpen, onClose }) {
           >
             {DRILL_CATEGORIES.map((cat) => {
               const isSel = activeCategory === cat.id;
+              const count =
+                cat.id === 'all'
+                  ? VOLLEYBALL_DRILLS.length
+                  : VOLLEYBALL_DRILLS.filter((d) => d.category === cat.id).length;
               return (
                 <button
                   key={cat.id}
                   type="button"
                   onClick={() => setActiveCategory(cat.id)}
                   style={{
+                    minHeight: '36px',
                     padding: '0.35rem 0.75rem',
                     borderRadius: '999px',
-                    border: isSel ? `1.5px solid ${cat.color}` : '1px solid rgba(255, 255, 255, 0.08)',
-                    background: isSel ? `${cat.color}25` : 'rgba(255, 255, 255, 0.03)',
+                    border: isSel
+                      ? `1.5px solid ${cat.color}`
+                      : '1px solid rgba(255, 255, 255, 0.08)',
+                    background: isSel ? `${cat.color}28` : 'rgba(255, 255, 255, 0.03)',
                     color: isSel ? '#ffffff' : '#94a3b8',
                     fontSize: '0.76rem',
                     fontWeight: 800,
-                    display: 'flex',
+                    display: 'inline-flex',
                     alignItems: 'center',
                     gap: '0.35rem',
                     cursor: 'pointer',
-                    whiteSpace: 'nowrap'
+                    whiteSpace: 'nowrap',
+                    flexShrink: 0
                   }}
                 >
                   <span style={{ color: cat.color }}>{getCategoryIcon(cat.icon)}</span>
                   <span>{cat.label}</span>
+                  <span style={{ opacity: 0.75, fontSize: '0.68rem' }}>({count})</span>
                 </button>
               );
             })}
           </div>
         )}
 
-        {/* =========================================================================
-            SCROLLABLE CONTENT AREA (DRILLS LIST OR DRILL DETAIL)
-           ========================================================================= */}
+        {/* SCROLLABLE BODY */}
         <div
           style={{
-            padding: '1rem 1.25rem',
+            padding: '1rem 1.15rem',
             overflowY: 'auto',
             WebkitOverflowScrolling: 'touch',
             flex: 1,
             display: 'flex',
             flexDirection: 'column',
-            gap: '1rem'
+            gap: '0.9rem'
           }}
         >
-          {/* -------------------------------------------------------------
-              VIEW 1: DRILL DETAIL WITH 2D ANIMATION
-             ------------------------------------------------------------- */}
           {selectedDrill ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-              {/* Back Button & Title Header */}
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
-                  onClick={() => setSelectedDrill(null)}
-                  style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}
+                  onClick={() => setSelectedDrillId(null)}
+                  style={{ minHeight: '38px', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
                 >
                   <ArrowLeft size={15} />
-                  <span>Back to Drills</span>
+                  <span>All Drills</span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => handleTogglePlan(selectedDrill.id)}
-                  style={{
-                    background: practicePlan.includes(selectedDrill.id) ? 'rgba(16, 185, 129, 0.2)' : 'rgba(255, 255, 255, 0.05)',
-                    border: practicePlan.includes(selectedDrill.id) ? '1.5px solid #10b981' : '1px solid rgba(255, 255, 255, 0.1)',
-                    borderRadius: '8px',
-                    padding: '0.35rem 0.75rem',
-                    color: practicePlan.includes(selectedDrill.id) ? '#34d399' : '#cbd5e1',
-                    fontSize: '0.78rem',
-                    fontWeight: 800,
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '0.35rem',
-                    cursor: 'pointer'
-                  }}
-                >
-                  {practicePlan.includes(selectedDrill.id) ? (
-                    <>
-                      <BookmarkCheck size={16} color="#10b981" />
-                      <span>In Practice Plan</span>
-                    </>
-                  ) : (
-                    <>
-                      <Bookmark size={16} />
-                      <span>+ Add to Practice Plan</span>
-                    </>
-                  )}
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                  <button
+                    type="button"
+                    className="drill-stepper-btn"
+                    disabled={selectedIdx <= 0}
+                    onClick={() =>
+                      selectedIdx > 0 && setSelectedDrillId(filteredDrills[selectedIdx - 1].id)
+                    }
+                  >
+                    <ChevronLeft size={15} /> Prev
+                  </button>
+                  <button
+                    type="button"
+                    className="drill-stepper-btn"
+                    disabled={selectedIdx < 0 || selectedIdx >= filteredDrills.length - 1}
+                    onClick={() =>
+                      selectedIdx >= 0 &&
+                      selectedIdx < filteredDrills.length - 1 &&
+                      setSelectedDrillId(filteredDrills[selectedIdx + 1].id)
+                    }
+                  >
+                    Next <ChevronRight size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    className="drill-stepper-btn"
+                    onClick={() => handleTogglePlan(selectedDrill.id)}
+                    style={{
+                      borderColor: isDrillInPlan(selectedDrill.id) ? '#10b981' : undefined,
+                      color: isDrillInPlan(selectedDrill.id) ? '#6ee7b7' : undefined
+                    }}
+                  >
+                    {isDrillInPlan(selectedDrill.id) ? (
+                      <>
+                        <BookmarkCheck size={15} color="#10b981" /> In Plan
+                      </>
+                    ) : (
+                      <>
+                        <Bookmark size={15} /> + Plan
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
 
-              {/* Title & Metadata Pills */}
               <div>
-                <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginBottom: '0.35rem' }}>
+                <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginBottom: '0.3rem' }}>
                   <span style={{ background: 'rgba(59, 130, 246, 0.2)', color: '#93c5fd', padding: '0.15rem 0.5rem', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 800 }}>
                     {selectedDrill.categoryLabel}
                   </span>
                   <span style={{ background: 'rgba(245, 158, 11, 0.2)', color: '#fbbf24', padding: '0.15rem 0.5rem', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 800 }}>
                     {selectedDrill.difficulty}
                   </span>
-                  <span style={{ background: 'rgba(168, 85, 247, 0.2)', color: '#e9d5ff', padding: '0.15rem 0.5rem', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 800 }}>
-                    Intensity: {selectedDrill.intensity}
-                  </span>
-                  <span style={{ background: 'rgba(255, 255, 255, 0.06)', color: '#cbd5e1', padding: '0.15rem 0.5rem', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
-                    <Clock size={12} /> {selectedDrill.durationMinutes} mins
-                  </span>
-                  <span style={{ background: 'rgba(255, 255, 255, 0.06)', color: '#cbd5e1', padding: '0.15rem 0.5rem', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
-                    <Users size={12} /> {selectedDrill.minPlayers}-{selectedDrill.maxPlayers} Players
+                  <span style={{ background: 'rgba(255, 255, 255, 0.06)', color: '#cbd5e1', padding: '0.15rem 0.5rem', borderRadius: '6px', fontSize: '0.72rem', fontWeight: 800 }}>
+                    {selectedDrill.durationMinutes}m • {selectedDrill.minPlayers}-{selectedDrill.maxPlayers} Players
                   </span>
                 </div>
-                <h2 style={{ fontSize: '1.35rem', fontWeight: 900, color: '#f8fafc', margin: 0 }}>
+                <h2 style={{ fontSize: '1.25rem', fontWeight: 900, color: '#f8fafc', margin: 0 }}>
                   {selectedDrill.title}
                 </h2>
               </div>
 
-              {/* 2D ANIMATED DEMONSTRATION */}
-              <DrillAnimationPlayer drill={selectedDrill} />
+              <DrillAnimationPlayer
+                drill={selectedDrill}
+                controlledPhaseIndex={syncedPhaseIndex}
+                onPhaseChange={(idx) => setSyncedPhaseIndex(idx)}
+              />
 
-              {/* Overview & Objective */}
-              <div style={{ background: 'rgba(15, 23, 42, 0.8)', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '12px', padding: '0.85rem' }}>
-                <div style={{ fontSize: '0.78rem', fontWeight: 900, color: '#38bdf8', marginBottom: '0.25rem', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-                  Drill Objective & Overview
+              <div style={{ background: 'rgba(15, 23, 42, 0.85)', border: '1px solid rgba(251, 191, 36, 0.3)', borderRadius: '12px', padding: '0.85rem' }}>
+                <div style={{ fontSize: '0.74rem', fontWeight: 900, color: '#fbbf24', marginBottom: '0.25rem' }}>
+                  COURT SETUP &amp; EQUIPMENT
                 </div>
-                <p style={{ fontSize: '0.86rem', color: '#e2e8f0', lineHeight: 1.5, margin: 0 }}>
-                  {selectedDrill.overview}
+                <p style={{ fontSize: '0.85rem', color: '#e2e8f0', margin: '0 0 0.45rem 0', lineHeight: 1.45 }}>
+                  {selectedDrill.setup}
                 </p>
-              </div>
-
-              {/* Setup & Equipment Grid */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '0.75rem' }}>
-                <div style={{ background: 'rgba(15, 23, 42, 0.8)', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '12px', padding: '0.85rem' }}>
-                  <div style={{ fontSize: '0.78rem', fontWeight: 900, color: '#fbbf24', marginBottom: '0.25rem', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-                    Court Setup
-                  </div>
-                  <p style={{ fontSize: '0.82rem', color: '#cbd5e1', lineHeight: 1.4, margin: 0 }}>
-                    {selectedDrill.setup}
-                  </p>
-                </div>
-
-                <div style={{ background: 'rgba(15, 23, 42, 0.8)', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '12px', padding: '0.85rem' }}>
-                  <div style={{ fontSize: '0.78rem', fontWeight: 900, color: '#a7f3d0', marginBottom: '0.35rem', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-                    Equipment Needed
-                  </div>
-                  <ul style={{ margin: 0, paddingLeft: '1.2rem', fontSize: '0.8rem', color: '#cbd5e1' }}>
-                    {selectedDrill.equipment.map((eq, i) => (
-                      <li key={i} style={{ marginBottom: '0.15rem' }}>{eq}</li>
-                    ))}
-                  </ul>
+                <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                  {selectedDrill.equipment.map((eq, i) => (
+                    <span
+                      key={i}
+                      style={{
+                        fontSize: '0.72rem',
+                        fontWeight: 800,
+                        color: '#a7f3d0',
+                        background: 'rgba(16, 185, 129, 0.14)',
+                        padding: '0.15rem 0.5rem',
+                        borderRadius: '999px'
+                      }}
+                    >
+                      ✓ {eq}
+                    </span>
+                  ))}
                 </div>
               </div>
 
-              {/* Step-by-Step Instructions */}
-              <div style={{ background: 'rgba(15, 23, 42, 0.8)', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '12px', padding: '0.85rem' }}>
-                <div style={{ fontSize: '0.78rem', fontWeight: 900, color: '#60a5fa', marginBottom: '0.5rem', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-                  Step-by-Step Drill Execution
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                <div style={{ fontSize: '0.75rem', fontWeight: 900, color: '#60a5fa' }}>
+                  HOW TO DO IT (TAP STEP TO SYNC COURT)
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
-                  {selectedDrill.instructions.map((inst, i) => (
-                    <div key={i} style={{ display: 'flex', gap: '0.5rem', alignItems: 'flex-start' }}>
-                      <span style={{ background: '#3b82f6', color: '#ffffff', fontWeight: 900, fontSize: '0.72rem', width: '18px', height: '18px', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, marginTop: '2px' }}>
-                        {i + 1}
-                      </span>
-                      <span style={{ fontSize: '0.84rem', color: '#f1f5f9', lineHeight: 1.4 }}>
+                {selectedDrill.instructions.map((inst, i) => {
+                  const phaseCount = selectedDrill.animationData?.phases?.length || 1;
+                  return (
+                    <div
+                      key={i}
+                      className="drill-step-card"
+                      onClick={() =>
+                        setSyncedPhaseIndex(
+                          Math.min(
+                            phaseCount - 1,
+                            Math.floor((i / Math.max(1, selectedDrill.instructions.length)) * phaseCount)
+                          )
+                        )
+                      }
+                    >
+                      <span className="drill-step-badge">{i + 1}</span>
+                      <span style={{ fontSize: '0.86rem', color: '#f1f5f9', lineHeight: 1.45 }}>
                         {inst}
                       </span>
                     </div>
-                  ))}
-                </div>
+                  );
+                })}
               </div>
 
-              {/* Key Coaching Cues */}
               <div style={{ background: 'linear-gradient(135deg, rgba(16, 185, 129, 0.15), rgba(15, 23, 42, 0.9))', border: '1.5px solid rgba(16, 185, 129, 0.4)', borderRadius: '12px', padding: '0.85rem' }}>
-                <div style={{ fontSize: '0.78rem', fontWeight: 900, color: '#34d399', marginBottom: '0.4rem', textTransform: 'uppercase', letterSpacing: '0.5px', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                <div style={{ fontSize: '0.76rem', fontWeight: 900, color: '#34d399', marginBottom: '0.4rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
                   <CheckCircle2 size={16} color="#10b981" />
-                  <span>Key Coaching Points to Watch</span>
+                  <span>KEY COACHING POINTS</span>
                 </div>
-                <ul style={{ margin: 0, paddingLeft: '1.2rem', fontSize: '0.84rem', color: '#e2e8f0', lineHeight: 1.45 }}>
+                <ul style={{ margin: 0, paddingLeft: '1.2rem', fontSize: '0.85rem', color: '#e2e8f0', lineHeight: 1.48 }}>
                   {selectedDrill.coachingKeys.map((cue, i) => (
-                    <li key={i} style={{ marginBottom: '0.25rem' }}>{cue}</li>
+                    <li key={i} style={{ marginBottom: '0.25rem' }}>
+                      {cue}
+                    </li>
                   ))}
                 </ul>
               </div>
-
-              {/* Variations & Progressions */}
-              {selectedDrill.variations && selectedDrill.variations.length > 0 && (
-                <div style={{ background: 'rgba(15, 23, 42, 0.8)', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '12px', padding: '0.85rem' }}>
-                  <div style={{ fontSize: '0.78rem', fontWeight: 900, color: '#c084fc', marginBottom: '0.35rem', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-                    Variations & Progressions
-                  </div>
-                  <ul style={{ margin: 0, paddingLeft: '1.2rem', fontSize: '0.82rem', color: '#cbd5e1' }}>
-                    {selectedDrill.variations.map((v, i) => (
-                      <li key={i} style={{ marginBottom: '0.2rem' }}>{v}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
             </div>
           ) : (
-            /* -------------------------------------------------------------
-                VIEW 2: DRILLS BROWSER GRID & SEARCH
-               ------------------------------------------------------------- */
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-              {/* Search & Filter Strip */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '0.5rem' }}>
                 <div style={{ position: 'relative' }}>
                   <Search size={16} color="#94a3b8" style={{ position: 'absolute', left: '0.75rem', top: '50%', transform: 'translateY(-50%)' }} />
@@ -425,7 +469,7 @@ export default function DrillCenterModal({ isOpen, onClose }) {
                     placeholder="Search drill name, skill, or equipment..."
                     value={searchTerm}
                     onChange={(e) => setSearchTerm(e.target.value)}
-                    style={{ paddingLeft: '2.2rem', fontSize: '0.86rem' }}
+                    style={{ paddingLeft: '2.2rem', fontSize: '0.86rem', minHeight: '40px' }}
                   />
                 </div>
 
@@ -433,7 +477,7 @@ export default function DrillCenterModal({ isOpen, onClose }) {
                   className="form-control"
                   value={difficultyFilter}
                   onChange={(e) => setDifficultyFilter(e.target.value)}
-                  style={{ fontSize: '0.82rem', padding: '0.4rem 0.6rem' }}
+                  style={{ fontSize: '0.82rem', padding: '0.4rem 0.65rem', minHeight: '40px' }}
                 >
                   <option value="all">All Levels</option>
                   <option value="beginner">Beginner</option>
@@ -442,79 +486,65 @@ export default function DrillCenterModal({ isOpen, onClose }) {
                 </select>
               </div>
 
-              {/* Count Banner */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.76rem', color: '#94a3b8' }}>
-                <span>Showing <strong>{filteredDrills.length}</strong> Drills</span>
-                {practicePlan.length > 0 && (
+                <span>
+                  Showing <strong>{filteredDrills.length}</strong> Drills
+                </span>
+                {planDrills.length > 0 && (
                   <span style={{ color: '#6ee7b7' }}>
-                    ⭐ {practicePlan.length} Drill(s) in Practice Plan ({totalPlanMinutes} mins)
+                    {planDrills.length} in Plan ({totalPlanMinutes}m)
                   </span>
                 )}
               </div>
 
-              {/* Drills Cards Grid */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '0.75rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '0.7rem' }}>
                 {filteredDrills.map((drill) => {
-                  const isInPlan = practicePlan.includes(drill.id);
+                  const inPlan = isDrillInPlan(drill.id);
+                  const isFav = favoriteIds.includes(drill.id);
 
                   return (
                     <div
                       key={drill.id}
-                      onClick={() => setSelectedDrill(drill)}
-                      style={{
-                        background: 'linear-gradient(135deg, rgba(30, 41, 59, 0.7), rgba(15, 23, 42, 0.95))',
-                        border: isInPlan ? '1.5px solid #10b981' : '1px solid rgba(255, 255, 255, 0.08)',
-                        borderRadius: '16px',
-                        padding: '0.85rem',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        justifyContent: 'space-between',
-                        gap: '0.65rem',
-                        cursor: 'pointer',
-                        transition: 'all 0.2s ease',
-                        boxShadow: '0 4px 15px rgba(0, 0, 0, 0.4)'
-                      }}
+                      className={`drill-browser-card ${inPlan ? 'in-plan' : ''}`}
+                      onClick={() => setSelectedDrillId(drill.id)}
                     >
-                      <div>
-                        {/* Top Pills */}
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem' }}>
-                          <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#38bdf8', background: 'rgba(56, 189, 248, 0.15)', padding: '0.1rem 0.4rem', borderRadius: '4px' }}>
-                            {drill.categoryLabel}
-                          </span>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#38bdf8', background: 'rgba(56, 189, 248, 0.15)', padding: '0.1rem 0.4rem', borderRadius: '4px' }}>
+                          {drill.categoryLabel}
+                        </span>
 
+                        <div style={{ display: 'flex', gap: '0.2rem' }}>
+                          <button
+                            type="button"
+                            onClick={(e) => handleToggleFavorite(drill.id, e)}
+                            style={{ background: 'none', border: 'none', padding: '0.2rem', cursor: 'pointer' }}
+                          >
+                            <Star size={16} color={isFav ? '#f59e0b' : '#64748b'} fill={isFav ? '#f59e0b' : 'none'} />
+                          </button>
                           <button
                             type="button"
                             onClick={(e) => handleTogglePlan(drill.id, e)}
-                            style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer' }}
-                            title={isInPlan ? 'Remove from Practice Plan' : 'Add to Practice Plan'}
+                            style={{ background: 'none', border: 'none', padding: '0.2rem', cursor: 'pointer' }}
                           >
-                            {isInPlan ? <BookmarkCheck size={18} color="#10b981" /> : <Bookmark size={18} color="#64748b" />}
+                            {inPlan ? <BookmarkCheck size={17} color="#10b981" /> : <Bookmark size={17} color="#64748b" />}
                           </button>
                         </div>
-
-                        {/* Title */}
-                        <h4 style={{ fontSize: '0.94rem', fontWeight: 900, color: '#f8fafc', margin: '0 0 0.35rem 0', lineHeight: 1.3 }}>
-                          {drill.title}
-                        </h4>
-
-                        {/* Description Preview */}
-                        <p style={{ fontSize: '0.78rem', color: '#94a3b8', margin: 0, lineHeight: 1.4, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
-                          {drill.overview}
-                        </p>
                       </div>
 
-                      {/* Bottom Details Strip */}
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: '0.45rem', borderTop: '1px solid rgba(255, 255, 255, 0.06)', fontSize: '0.72rem', color: '#cbd5e1' }}>
-                        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
-                          <span style={{ display: 'flex', alignItems: 'center', gap: '0.2rem' }}>
-                            <Clock size={12} color="#60a5fa" /> {drill.durationMinutes}m
-                          </span>
-                          <span style={{ display: 'flex', alignItems: 'center', gap: '0.2rem' }}>
-                            <Users size={12} color="#c084fc" /> {drill.minPlayers}-{drill.maxPlayers}
-                          </span>
-                        </div>
+                      <h4 style={{ fontSize: '0.92rem', fontWeight: 900, color: '#f8fafc', margin: 0, lineHeight: 1.3 }}>
+                        {drill.title}
+                      </h4>
 
-                        <span style={{ color: '#34d399', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '0.2rem' }}>
+                      <p style={{ fontSize: '0.76rem', color: '#94a3b8', margin: 0, lineHeight: 1.38, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                        {drill.overview}
+                      </p>
+
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: '0.35rem', borderTop: '1px solid rgba(255, 255, 255, 0.06)', fontSize: '0.72rem', color: '#cbd5e1' }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                          <Clock size={12} color="#60a5fa" /> {drill.durationMinutes}m •{' '}
+                          <Users size={12} color="#c084fc" /> {drill.minPlayers}-{drill.maxPlayers}
+                        </span>
+                        <span style={{ color: '#34d399', fontWeight: 800, display: 'inline-flex', alignItems: 'center', gap: '0.15rem' }}>
                           <span>Animate</span>
                           <ChevronRight size={13} />
                         </span>
@@ -527,89 +557,62 @@ export default function DrillCenterModal({ isOpen, onClose }) {
           )}
         </div>
 
-        {/* =========================================================================
-            PRACTICE PLAN SLIDE-UP DRAWER
-           ========================================================================= */}
+        {/* PRACTICE PLAN DRAWER */}
         {isPlanDrawerOpen && (
           <div
             style={{
               background: '#090e1a',
               borderTop: '2px solid #10b981',
-              padding: '1rem 1.25rem',
+              padding: '0.95rem 1.15rem',
               display: 'flex',
               flexDirection: 'column',
-              gap: '0.75rem',
+              gap: '0.65rem',
               maxHeight: '40vh',
-              overflowY: 'auto',
-              WebkitOverflowScrolling: 'touch',
-              boxShadow: '0 -15px 30px rgba(0, 0, 0, 0.8)'
+              overflowY: 'auto'
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div>
-                <div style={{ fontSize: '0.95rem', fontWeight: 900, color: '#f8fafc', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                  <ListOrdered size={16} color="#10b981" />
-                  <span>Today's Practice Session Plan</span>
-                </div>
-                <div style={{ fontSize: '0.74rem', color: '#a7f3d0' }}>
-                  {planDrills.length} Drills Selected • Total Estimated Duration: <strong>{totalPlanMinutes} Minutes</strong>
-                </div>
+              <div style={{ fontSize: '0.9rem', fontWeight: 900, color: '#f8fafc' }}>
+                Practice Plan ({planDrills.length} Drills • {totalPlanMinutes}m)
               </div>
-
               <button
                 type="button"
                 onClick={() => setPracticePlan([])}
-                style={{ background: 'none', border: 'none', color: '#f87171', fontSize: '0.75rem', fontWeight: 700, cursor: 'pointer' }}
+                style={{ background: 'none', border: 'none', color: '#f87171', fontSize: '0.75rem', fontWeight: 800, cursor: 'pointer' }}
               >
-                Clear Plan
+                Clear
               </button>
             </div>
 
-            {planDrills.length === 0 ? (
-              <div style={{ padding: '1rem', textAlign: 'center', color: '#64748b', fontSize: '0.82rem' }}>
-                No drills added yet. Tap the bookmark icon on any drill to add it to today's practice!
+            {planDrills.map((d, index) => (
+              <div
+                key={d.id}
+                onClick={() => {
+                  setSelectedDrillId(d.id);
+                  setIsPlanDrawerOpen(false);
+                }}
+                style={{
+                  background: 'rgba(30, 41, 59, 0.65)',
+                  borderRadius: '8px',
+                  padding: '0.5rem 0.75rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  cursor: 'pointer'
+                }}
+              >
+                <span style={{ fontSize: '0.82rem', fontWeight: 800, color: '#ffffff' }}>
+                  {index + 1}. {d.title} ({d.durationMinutes}m)
+                </span>
+                <button
+                  type="button"
+                  onClick={(e) => handleTogglePlan(d.id, e)}
+                  style={{ background: 'none', border: 'none', color: '#f87171', cursor: 'pointer' }}
+                >
+                  <Trash2 size={15} />
+                </button>
               </div>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
-                {planDrills.map((d, index) => (
-                  <div
-                    key={d.id}
-                    style={{
-                      background: 'rgba(30, 41, 59, 0.6)',
-                      border: '1px solid rgba(255, 255, 255, 0.08)',
-                      borderRadius: '8px',
-                      padding: '0.5rem 0.75rem',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between'
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                      <span style={{ background: '#10b981', color: '#0f172a', fontWeight: 900, fontSize: '0.74rem', width: '20px', height: '20px', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                        {index + 1}
-                      </span>
-                      <div>
-                        <div style={{ fontSize: '0.84rem', fontWeight: 800, color: '#ffffff' }}>
-                          {d.title}
-                        </div>
-                        <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>
-                          {d.categoryLabel} • {d.durationMinutes} mins
-                        </div>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => handleTogglePlan(d.id)}
-                      style={{ background: 'none', border: 'none', color: '#f87171', cursor: 'pointer', padding: '0.2rem' }}
-                      title="Remove from plan"
-                    >
-                      <Trash2 size={15} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
+            ))}
           </div>
         )}
       </div>

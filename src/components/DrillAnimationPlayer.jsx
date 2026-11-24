@@ -3,21 +3,51 @@ import {
   Play,
   Pause,
   RotateCcw,
-  FastForward,
   ChevronRight,
   ChevronLeft,
   Repeat,
-  Sparkles,
   Info,
-  Sliders,
-  Maximize2
+  Maximize2,
+  Minimize2,
+  Grid,
+  Sun,
+  Moon,
+  Hand
 } from 'lucide-react';
 
-export default function DrillAnimationPlayer({ drill }) {
-  const [currentPhaseIndex, setCurrentPhaseIndex] = useState(0);
+const COURT_THEME_KEY = 'gostandoverthere_drill_court_theme_v1';
+const SHOW_ZONES_KEY = 'gostandoverthere_drill_show_zones_v1';
+
+export default function DrillAnimationPlayer({
+  drill,
+  controlledPhaseIndex,
+  onPhaseChange,
+  onToggleHuddle,
+  isHuddleMode = false
+}) {
+  const [internalPhaseIndex, setInternalPhaseIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(true);
   const [speedMultiplier, setSpeedMultiplier] = useState(1);
   const [isLooping, setIsLooping] = useState(true);
+  const [spotlightPlayerId, setSpotlightPlayerId] = useState(null);
+  const [courtTheme, setCourtTheme] = useState(() => {
+    try {
+      return localStorage.getItem(COURT_THEME_KEY) || 'wood';
+    } catch {
+      return 'wood';
+    }
+  });
+  const [showZones, setShowZones] = useState(() => {
+    try {
+      const saved = localStorage.getItem(SHOW_ZONES_KEY);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+
+  const touchStartRef = useRef(null);
+  const timerRef = useRef(null);
 
   const animationData = drill?.animationData || {
     courtType: 'half',
@@ -25,29 +55,61 @@ export default function DrillAnimationPlayer({ drill }) {
   };
 
   const phases = animationData.phases || [];
+  const isControlled = typeof controlledPhaseIndex === 'number';
+  const currentPhaseIndex = isControlled
+    ? Math.min(Math.max(0, controlledPhaseIndex), Math.max(0, phases.length - 1))
+    : internalPhaseIndex;
+
+  const setPhaseIndex = (updater) => {
+    const next = typeof updater === 'function' ? updater(currentPhaseIndex) : updater;
+    if (!isControlled) {
+      setInternalPhaseIndex(next);
+    }
+    if (onPhaseChange) {
+      onPhaseChange(next);
+    }
+  };
+
   const currentPhase = phases[currentPhaseIndex] || phases[0];
-  const timerRef = useRef(null);
+
+  // Persist court preferences
+  const handleToggleCourtTheme = () => {
+    const next = courtTheme === 'wood' ? 'dark' : 'wood';
+    setCourtTheme(next);
+    try {
+      localStorage.setItem(COURT_THEME_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleToggleZones = () => {
+    const next = !showZones;
+    setShowZones(next);
+    try {
+      localStorage.setItem(SHOW_ZONES_KEY, String(next));
+    } catch {
+      // ignore
+    }
+  };
 
   // Auto-advance phases when playing
   useEffect(() => {
-    if (!isPlaying || phases.length === 0) {
+    if (!isPlaying || phases.length <= 1) {
       if (timerRef.current) clearTimeout(timerRef.current);
       return;
     }
 
-    const duration = (currentPhase?.duration || 2500) / speedMultiplier;
+    const duration = (currentPhase?.duration || 2400) / speedMultiplier;
 
     timerRef.current = setTimeout(() => {
-      setCurrentPhaseIndex((prev) => {
-        if (prev < phases.length - 1) {
-          return prev + 1;
-        } else if (isLooping) {
-          return 0;
-        } else {
-          setIsPlaying(false);
-          return prev;
-        }
-      });
+      if (currentPhaseIndex < phases.length - 1) {
+        setPhaseIndex(currentPhaseIndex + 1);
+      } else if (isLooping) {
+        setPhaseIndex(0);
+      } else {
+        setIsPlaying(false);
+      }
     }, duration);
 
     return () => {
@@ -55,9 +117,11 @@ export default function DrillAnimationPlayer({ drill }) {
     };
   }, [isPlaying, currentPhaseIndex, speedMultiplier, isLooping, phases.length]);
 
-  // Reset phase when drill changes
+  // Reset phase & spotlight when drill changes
   useEffect(() => {
-    setCurrentPhaseIndex(0);
+    setInternalPhaseIndex(0);
+    if (onPhaseChange) onPhaseChange(0);
+    setSpotlightPlayerId(null);
     setIsPlaying(true);
   }, [drill?.id]);
 
@@ -70,491 +134,705 @@ export default function DrillAnimationPlayer({ drill }) {
   }
 
   const isFullCourt = animationData.courtType === 'full';
-  const transitionDuration = (currentPhase?.duration || 2200) / (speedMultiplier * 1000);
-  const ballHeight = currentPhase?.ball?.height || 1.5;
+  const isWood = courtTheme === 'wood';
+  const phaseDurationMs = (currentPhase?.duration || 2400) / speedMultiplier;
+  const transitionDuration = Math.min(1.4, phaseDurationMs / 1000 * 0.78);
+  const ballHeight = currentPhase?.ball?.height ?? 1.6;
+
+  // Touch swipe handlers for iPad Mini one-handed phase scrubbing
+  const handleTouchStart = (e) => {
+    if (!e.touches || e.touches.length !== 1) return;
+    touchStartRef.current = {
+      x: e.touches[0].clientX,
+      y: e.touches[0].clientY,
+      time: Date.now()
+    };
+  };
+
+  const handleTouchEnd = (e) => {
+    if (!touchStartRef.current || !e.changedTouches || e.changedTouches.length === 0) return;
+    const dx = e.changedTouches[0].clientX - touchStartRef.current.x;
+    const dy = e.changedTouches[0].clientY - touchStartRef.current.y;
+    touchStartRef.current = null;
+
+    if (Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+      setIsPlaying(false);
+      if (dx < 0 && currentPhaseIndex < phases.length - 1) {
+        setPhaseIndex(currentPhaseIndex + 1);
+      } else if (dx > 0 && currentPhaseIndex > 0) {
+        setPhaseIndex(currentPhaseIndex - 1);
+      }
+    }
+  };
+
+  const spotlightPlayer = currentPhase?.players?.find((p) => p.id === spotlightPlayerId) || null;
+
+  // Half-court vs Full-court zone coordinates
+  const halfCourtZones = [
+    { label: 'Z4', sub: 'LF', x: 23, y: 31 },
+    { label: 'Z3', sub: 'MF', x: 50, y: 31 },
+    { label: 'Z2', sub: 'RF', x: 77, y: 31 },
+    { label: 'Z5', sub: 'LB', x: 23, y: 69 },
+    { label: 'Z6', sub: 'MB', x: 50, y: 69 },
+    { label: 'Z1', sub: 'RB', x: 77, y: 69 }
+  ];
+
+  const fullCourtZones = [
+    // Side B (Top — facing net downward: Z2 left, Z3 mid, Z4 right; Z1 top-left, Z6 top-mid, Z5 top-right)
+    { label: 'Z1', x: 23, y: 21 },
+    { label: 'Z6', x: 50, y: 21 },
+    { label: 'Z5', x: 77, y: 21 },
+    { label: 'Z2', x: 23, y: 42 },
+    { label: 'Z3', x: 50, y: 42 },
+    { label: 'Z4', x: 77, y: 42 },
+    // Side A (Bottom — facing net upward: Z4 left, Z3 mid, Z2 right; Z5 bot-left, Z6 bot-mid, Z1 bot-right)
+    { label: 'Z4', x: 23, y: 58 },
+    { label: 'Z3', x: 50, y: 58 },
+    { label: 'Z2', x: 77, y: 58 },
+    { label: 'Z5', x: 23, y: 79 },
+    { label: 'Z6', x: 50, y: 79 },
+    { label: 'Z1', x: 77, y: 79 }
+  ];
 
   return (
-    <div
-      style={{
-        background: 'linear-gradient(180deg, #0d1527 0%, #060a14 100%)',
-        border: '1.5px solid rgba(59, 130, 246, 0.4)',
-        borderRadius: '20px',
-        padding: '1rem',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: '0.85rem',
-        boxShadow: '0 15px 35px rgba(0, 0, 0, 0.75), 0 0 25px rgba(59, 130, 246, 0.15)',
-        overflow: 'hidden'
-      }}
-    >
+    <div className={`drill-anim-card ${isHuddleMode ? 'is-huddle' : ''}`}>
       {/* =========================================================================
-          TOP PHASE SELECTOR STRIP
+          1. TOP HEADER & QUICK VISUAL AIDS BAR (IPAD MINI TOUCH SIZED)
          ========================================================================= */}
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-          <span style={{ display: 'inline-block', width: '8px', height: '8px', borderRadius: '50%', background: '#10b981', boxShadow: '0 0 10px #10b981' }} />
-          <span style={{ fontSize: '0.86rem', fontWeight: 900, color: '#f8fafc', letterSpacing: '0.2px' }}>
-            2D Life-Like Drill Movement
+      <div className="drill-anim-topbar">
+        <div className="drill-anim-title-group">
+          <span
+            className={`drill-live-dot ${isPlaying ? 'playing' : 'paused'}`}
+            aria-hidden="true"
+          />
+          <span className="drill-anim-heading">
+            {isFullCourt ? 'Full-Court 2D Demo' : 'Half-Court 2D Demo'}
+          </span>
+          <span className="drill-swipe-hint">
+            <Hand size={12} /> Swipe steps
           </span>
         </div>
 
-        {/* Phase Pills */}
-        <div style={{ display: 'flex', gap: '0.35rem', overflowX: 'auto', WebkitOverflowScrolling: 'touch' }}>
-          {phases.map((ph, idx) => {
-            const isCur = idx === currentPhaseIndex;
-            return (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => {
-                  setCurrentPhaseIndex(idx);
-                  setIsPlaying(false);
-                }}
-                style={{
-                  padding: '0.22rem 0.65rem',
-                  borderRadius: '999px',
-                  border: isCur ? '1.5px solid #3b82f6' : '1px solid rgba(255, 255, 255, 0.08)',
-                  background: isCur ? 'linear-gradient(135deg, rgba(59, 130, 246, 0.4), rgba(37, 99, 235, 0.5))' : 'rgba(255, 255, 255, 0.04)',
-                  color: isCur ? '#ffffff' : '#94a3b8',
-                  fontSize: '0.72rem',
-                  fontWeight: 800,
-                  cursor: 'pointer',
-                  whiteSpace: 'nowrap',
-                  boxShadow: isCur ? '0 0 12px rgba(59, 130, 246, 0.5)' : 'none'
-                }}
-              >
-                Step {idx + 1}
-              </button>
-            );
-          })}
+        <div className="drill-anim-toggles">
+          <button
+            type="button"
+            className={`drill-chip-toggle ${showZones ? 'active' : ''}`}
+            onClick={handleToggleZones}
+            title="Show or Hide Court Zones 1–6"
+          >
+            <Grid size={13} />
+            <span>Zones 1-6</span>
+          </button>
+
+          <button
+            type="button"
+            className="drill-chip-toggle"
+            onClick={handleToggleCourtTheme}
+            title="Switch between Maple Gym Floor and Dark Tactical Court"
+          >
+            {isWood ? <Moon size={13} /> : <Sun size={13} />}
+            <span>{isWood ? 'Dark' : 'Wood'}</span>
+          </button>
+
+          {onToggleHuddle && (
+            <button
+              type="button"
+              className={`drill-chip-toggle huddle-btn ${isHuddleMode ? 'active' : ''}`}
+              onClick={onToggleHuddle}
+              title={isHuddleMode ? 'Exit Huddle Presentation View' : 'Expand Full-Screen iPad Huddle View to Show Team'}
+            >
+              {isHuddleMode ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+              <span>{isHuddleMode ? 'Exit Huddle' : 'Show Team'}</span>
+            </button>
+          )}
         </div>
       </div>
 
       {/* =========================================================================
-          2D ANIMATED VOLLEYBALL COURT (SMOOTH VECTORS, 3D SHADOWS & ACTION BADGES)
+          2. STEP PILL SCRUBBER WITH LIVE PROGRESS BAR
+         ========================================================================= */}
+      <div className="drill-phase-strip" role="tablist" aria-label="Drill Animation Phases">
+        {phases.map((ph, idx) => {
+          const isCur = idx === currentPhaseIndex;
+          const shortTitle = ph.name
+            ? ph.name.replace(/^Phase\s*\d+\s*:\s*/i, '')
+            : `Step ${idx + 1}`;
+          return (
+            <button
+              key={idx}
+              type="button"
+              role="tab"
+              aria-selected={isCur}
+              className={`drill-phase-pill ${isCur ? 'active' : ''}`}
+              onClick={() => {
+                setPhaseIndex(idx);
+                setIsPlaying(false);
+              }}
+            >
+              <span className="drill-phase-num">{idx + 1}</span>
+              <span className="drill-phase-label">{shortTitle}</span>
+              {isCur && isPlaying && phases.length > 1 && (
+                <span
+                  key={`${drill.id}-${currentPhaseIndex}-${speedMultiplier}`}
+                  className="drill-phase-progress"
+                  style={{ animationDuration: `${phaseDurationMs}ms` }}
+                />
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* =========================================================================
+          3. INTERACTIVE 2D ANIMATED VOLLEYBALL COURT
          ========================================================================= */}
       <div
-        style={{
-          position: 'relative',
-          width: '100%',
-          aspectRatio: isFullCourt ? '1.4 / 1' : '1.7 / 1',
-          background: 'radial-gradient(ellipse at center, #1e293b 0%, #0f172a 100%)',
-          borderRadius: '16px',
-          border: '2px solid rgba(255, 255, 255, 0.15)',
-          overflow: 'hidden',
-          boxShadow: 'inset 0 0 50px rgba(0, 0, 0, 0.85)'
+        className={`drill-court-stage ${isFullCourt ? 'full-court' : 'half-court'} ${isWood ? 'theme-wood' : 'theme-dark'}`}
+        onTouchStart={handleTouchStart}
+        onTouchEnd={handleTouchEnd}
+        onClick={() => {
+          if (spotlightPlayerId) setSpotlightPlayerId(null);
         }}
       >
         <svg
           viewBox="0 0 100 100"
-          style={{
-            width: '100%',
-            height: '100%',
-            position: 'absolute',
-            top: 0,
-            left: 0
-          }}
+          preserveAspectRatio="xMidYMid meet"
+          className="drill-court-svg"
         >
-          {/* Defs for gradients & arrow markers */}
           <defs>
-            <marker id="arrow-blue" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-              <path d="M0,0 L0,6 L6,3 z" fill="#60a5fa" />
-            </marker>
-            <marker id="arrow-orange" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-              <path d="M0,0 L0,6 L6,3 z" fill="#fb923c" />
-            </marker>
-            <marker id="arrow-green" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-              <path d="M0,0 L0,6 L6,3 z" fill="#34d399" />
-            </marker>
+            <linearGradient id="wood-floor-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#d99b56" />
+              <stop offset="50%" stopColor="#c98842" />
+              <stop offset="100%" stopColor="#b87632" />
+            </linearGradient>
+            <linearGradient id="wood-apron-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stopColor="#1e3a5f" />
+              <stop offset="100%" stopColor="#0f233d" />
+            </linearGradient>
+            <pattern id="wood-planks" width="6" height="100" patternUnits="userSpaceOnUse">
+              <line x1="6" y1="0" x2="6" y2="100" stroke="rgba(92, 48, 12, 0.16)" strokeWidth="0.35" />
+            </pattern>
             <radialGradient id="ball-shadow" cx="50%" cy="50%" r="50%">
-              <stop offset="0%" stopColor="rgba(0,0,0,0.6)" />
+              <stop offset="0%" stopColor="rgba(0,0,0,0.65)" />
               <stop offset="100%" stopColor="rgba(0,0,0,0)" />
             </radialGradient>
+            <marker id="move-arrow" markerWidth="5" markerHeight="5" refX="4.2" refY="2.5" orient="auto">
+              <path d="M0,0.4 L0,4.6 L4.6,2.5 z" fill="#ffffff" />
+            </marker>
+            <marker id="ball-arrow" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto">
+              <path d="M0,0.4 L0,4.6 L4.6,2.5 z" fill="#fbbf24" />
+            </marker>
           </defs>
 
-          {/* Court Wood Flooring Fill with subtle court shine */}
-          <rect x="5" y="5" width="90" height="90" fill="#1e293b" rx="4" />
+          {/* Outer Out-of-Bounds Apron */}
+          <rect
+            x="1"
+            y="1"
+            width="98"
+            height="98"
+            rx="4"
+            fill={isWood ? 'url(#wood-apron-grad)' : '#0b1324'}
+          />
 
-          {/* Court Grid Texture Lines */}
-          <line x1="30" y1="10" x2="30" y2="90" stroke="rgba(255,255,255,0.03)" strokeWidth="0.5" />
-          <line x1="50" y1="10" x2="50" y2="90" stroke="rgba(255,255,255,0.03)" strokeWidth="0.5" />
-          <line x1="70" y1="10" x2="70" y2="90" stroke="rgba(255,255,255,0.03)" strokeWidth="0.5" />
-
-          {/* Court Boundary Lines (Sidelines & Endlines) */}
+          {/* Main Court Playing Surface */}
           <rect
             x="10"
             y="10"
             width="80"
             height="80"
-            fill="rgba(59, 130, 246, 0.05)"
+            fill={isWood ? 'url(#wood-floor-grad)' : '#17233b'}
+          />
+          {isWood && <rect x="10" y="10" width="80" height="80" fill="url(#wood-planks)" />}
+
+          {/* Front-Row Attack Zone Subtle Highlight */}
+          {isFullCourt ? (
+            <rect
+              x="10"
+              y="35"
+              width="80"
+              height="30"
+              fill={isWood ? 'rgba(255, 255, 255, 0.09)' : 'rgba(59, 130, 246, 0.08)'}
+            />
+          ) : (
+            <rect
+              x="10"
+              y="15"
+              width="80"
+              height="30"
+              fill={isWood ? 'rgba(255, 255, 255, 0.1)' : 'rgba(59, 130, 246, 0.08)'}
+            />
+          )}
+
+          {/* Crisp Court Boundary Lines */}
+          <rect
+            x="10"
+            y="10"
+            width="80"
+            height="80"
+            fill="none"
             stroke="#ffffff"
-            strokeWidth="1.2"
-            strokeOpacity="0.85"
+            strokeWidth="1.25"
           />
 
+          {/* Optional Zone 1-6 Watermarks */}
+          {showZones &&
+            (isFullCourt ? fullCourtZones : halfCourtZones).map((z, idx) => (
+              <g key={`zone-${idx}`} transform={`translate(${z.x}, ${z.y})`} style={{ pointerEvents: 'none' }}>
+                <circle
+                  cx="0"
+                  cy="0"
+                  r={isFullCourt ? '3.8' : '4.8'}
+                  fill={isWood ? 'rgba(15, 23, 42, 0.22)' : 'rgba(255, 255, 255, 0.05)'}
+                />
+                <text
+                  x="0"
+                  y={isFullCourt ? '1.1' : '1.3'}
+                  fill={isWood ? 'rgba(255, 255, 255, 0.72)' : 'rgba(255, 255, 255, 0.28)'}
+                  fontSize={isFullCourt ? '2.8' : '3.4'}
+                  fontWeight="900"
+                  textAnchor="middle"
+                >
+                  {z.label}
+                </text>
+              </g>
+            ))}
+
+          {/* Net, Attack Lines & Antennas */}
           {isFullCourt ? (
             <>
-              {/* Full Court: Net at Center Line (y = 50) */}
-              <line x1="6" y1="50" x2="94" y2="50" stroke="#f59e0b" strokeWidth="2.5" strokeDasharray="2,1" />
-              <line x1="6" y1="50" x2="94" y2="50" stroke="#ffffff" strokeWidth="0.8" />
-              <circle cx="10" cy="50" r="1.6" fill="#ef4444" />
-              <circle cx="90" cy="50" r="1.6" fill="#ef4444" />
+              {/* Side B 10ft Attack Line (y=35) & Side A 10ft Attack Line (y=65) */}
+              <line x1="10" y1="35" x2="90" y2="35" stroke="#ffffff" strokeWidth="0.95" />
+              <line x1="6" y1="35" x2="10" y2="35" stroke="#ffffff" strokeWidth="0.7" strokeDasharray="1,1" />
+              <line x1="90" y1="35" x2="94" y2="35" stroke="#ffffff" strokeWidth="0.7" strokeDasharray="1,1" />
 
-              {/* Side A Attack Line (10ft line at y = 65) */}
-              <line x1="10" y1="65" x2="90" y2="65" stroke="#ffffff" strokeWidth="0.9" strokeDasharray="3,2" strokeOpacity="0.6" />
-              {/* Side B Attack Line (10ft line at y = 35) */}
-              <line x1="10" y1="35" x2="90" y2="35" stroke="#ffffff" strokeWidth="0.9" strokeDasharray="3,2" strokeOpacity="0.6" />
+              <line x1="10" y1="65" x2="90" y2="65" stroke="#ffffff" strokeWidth="0.95" />
+              <line x1="6" y1="65" x2="10" y2="65" stroke="#ffffff" strokeWidth="0.7" strokeDasharray="1,1" />
+              <line x1="90" y1="65" x2="94" y2="65" stroke="#ffffff" strokeWidth="0.7" strokeDasharray="1,1" />
 
-              {/* Side Labels */}
-              <text x="50" y="8" fill="#93c5fd" fontSize="2.8" fontWeight="900" textAnchor="middle" opacity="0.6">SIDE B (OPPONENT / SERVE)</text>
-              <text x="50" y="96" fill="#6ee7b7" fontSize="2.8" fontWeight="900" textAnchor="middle" opacity="0.6">SIDE A (OUR TEAM)</text>
+              {/* Net Mesh Shadow + Tape at y=50 */}
+              <line x1="6" y1="51.2" x2="94" y2="51.2" stroke="rgba(0,0,0,0.4)" strokeWidth="1.8" />
+              <line x1="5" y1="50" x2="95" y2="50" stroke="#f59e0b" strokeWidth="2.4" />
+              <line x1="5" y1="50" x2="95" y2="50" stroke="#ffffff" strokeWidth="1.1" strokeDasharray="2.5,1.2" />
+              {/* Posts & Red/White Antennas */}
+              <circle cx="5.5" cy="50" r="1.5" fill="#475569" stroke="#ffffff" strokeWidth="0.5" />
+              <circle cx="94.5" cy="50" r="1.5" fill="#475569" stroke="#ffffff" strokeWidth="0.5" />
+              <circle cx="10" cy="50" r="1.7" fill="#ef4444" stroke="#ffffff" strokeWidth="0.6" />
+              <circle cx="90" cy="50" r="1.7" fill="#ef4444" stroke="#ffffff" strokeWidth="0.6" />
+
+              <text x="50" y="6.8" fill="#cbd5e1" fontSize="2.7" fontWeight="900" textAnchor="middle">
+                SIDE B (OPPONENT / SERVER)
+              </text>
+              <text x="50" y="96.5" fill="#6ee7b7" fontSize="2.7" fontWeight="900" textAnchor="middle">
+                SIDE A (OUR COURT)
+              </text>
             </>
           ) : (
             <>
-              {/* Half Court: Net at Top (y = 15) */}
-              <line x1="6" y1="15" x2="94" y2="15" stroke="#f59e0b" strokeWidth="3" strokeDasharray="2,1" />
-              <line x1="6" y1="15" x2="94" y2="15" stroke="#ffffff" strokeWidth="1" />
-              <circle cx="10" cy="15" r="1.8" fill="#ef4444" />
-              <circle cx="90" cy="15" r="1.8" fill="#ef4444" />
+              {/* 10ft Attack Line at y=45 */}
+              <line x1="10" y1="45" x2="90" y2="45" stroke="#ffffff" strokeWidth="1.05" />
+              <line x1="6" y1="45" x2="10" y2="45" stroke="#ffffff" strokeWidth="0.75" strokeDasharray="1,1" />
+              <line x1="90" y1="45" x2="94" y2="45" stroke="#ffffff" strokeWidth="0.75" strokeDasharray="1,1" />
+              <text
+                x="88.5"
+                y="43.5"
+                fill="#ffffff"
+                fontSize="2.4"
+                fontWeight="900"
+                textAnchor="end"
+                opacity="0.85"
+              >
+                10FT ATTACK LINE
+              </text>
 
-              {/* 10ft Attack Line at y = 45 */}
-              <line x1="10" y1="45" x2="90" y2="45" stroke="#ffffff" strokeWidth="1" strokeDasharray="3,2" strokeOpacity="0.75" />
-              <text x="50" y="11" fill="#f59e0b" fontSize="3.2" fontWeight="900" textAnchor="middle">━━━━ NET (ATTACK ZONE) ━━━━</text>
-              <text x="88" y="44" fill="#cbd5e1" fontSize="2.4" fontWeight="800" textAnchor="end" opacity="0.6">10FT ATTACK LINE</text>
+              {/* Net at y=15 */}
+              <line x1="6" y1="16.4" x2="94" y2="16.4" stroke="rgba(0,0,0,0.42)" strokeWidth="2" />
+              <line x1="5" y1="15" x2="95" y2="15" stroke="#f59e0b" strokeWidth="2.8" />
+              <line x1="5" y1="15" x2="95" y2="15" stroke="#ffffff" strokeWidth="1.2" strokeDasharray="2.5,1.2" />
+              <circle cx="5.5" cy="15" r="1.6" fill="#475569" stroke="#ffffff" strokeWidth="0.5" />
+              <circle cx="94.5" cy="15" r="1.6" fill="#475569" stroke="#ffffff" strokeWidth="0.5" />
+              <circle cx="10" cy="15" r="1.9" fill="#ef4444" stroke="#ffffff" strokeWidth="0.6" />
+              <circle cx="90" cy="15" r="1.9" fill="#ef4444" stroke="#ffffff" strokeWidth="0.6" />
+
+              <text x="50" y="7" fill="#fbbf24" fontSize="3" fontWeight="900" textAnchor="middle">
+                ━━━ NET &amp; ANTENNAS ━━━
+              </text>
+              <text x="50" y="96.5" fill="#cbd5e1" fontSize="2.5" fontWeight="800" textAnchor="middle">
+                ENDLINE / BASELINE (30 FT)
+              </text>
             </>
           )}
 
-          {/* Dynamic Player Movement Paths (Dashed vectors showing where players run) */}
+          {/* Player Footwork Vectors + Ghost Starting Rings */}
           {currentPhase?.players?.map((player) => {
             if (!player.path || player.path.length < 2) return null;
             const start = player.path[0];
             const end = player.path[1];
+            const isDimmed = spotlightPlayerId && spotlightPlayerId !== player.id;
             return (
-              <g key={`path-${player.id}`}>
+              <g key={`path-${player.id}`} opacity={isDimmed ? 0.2 : 0.92}>
+                {/* Ghost Start Ring */}
+                <circle
+                  cx={start.x}
+                  cy={start.y}
+                  r="3.2"
+                  fill="none"
+                  stroke={player.color || '#60a5fa'}
+                  strokeWidth="0.7"
+                  strokeDasharray="1.4,1.2"
+                />
+                {/* Movement Vector */}
                 <line
                   x1={start.x}
                   y1={start.y}
                   x2={end.x}
                   y2={end.y}
-                  stroke={player.color || '#60a5fa'}
-                  strokeWidth="0.8"
-                  strokeDasharray="2,2"
-                  strokeOpacity="0.7"
-                  markerEnd="url(#arrow-blue)"
+                  stroke="#ffffff"
+                  strokeWidth="1.2"
+                  strokeDasharray="2.2,1.6"
+                  markerEnd="url(#move-arrow)"
                 />
               </g>
             );
           })}
 
-          {/* Animated Ball Trajectory Line (Parabolic Flight Path) */}
-          {currentPhase?.ball?.arc && currentPhase.ball.from && (
-            <path
-              d={`M ${currentPhase.ball.from.x} ${currentPhase.ball.from.y} Q ${(currentPhase.ball.from.x + currentPhase.ball.x) / 2} ${Math.min(currentPhase.ball.from.y, currentPhase.ball.y) - 14} ${currentPhase.ball.x} ${currentPhase.ball.y}`}
-              fill="none"
-              stroke="#fbbf24"
-              strokeWidth="1.4"
-              strokeDasharray="2.5,2.5"
-              strokeOpacity="0.9"
-            />
+          {/* Parabolic Ball Flight Path + Landing Target Ring */}
+          {currentPhase?.ball?.visible && currentPhase?.ball?.arc && currentPhase.ball.from && (
+            <g>
+              <circle
+                cx={currentPhase.ball.x}
+                cy={currentPhase.ball.y}
+                r="4.2"
+                fill="rgba(251, 191, 36, 0.18)"
+                stroke="#fbbf24"
+                strokeWidth="0.7"
+                strokeDasharray="1.5,1.2"
+              />
+              <path
+                d={`M ${currentPhase.ball.from.x} ${currentPhase.ball.from.y} Q ${(currentPhase.ball.from.x + currentPhase.ball.x) / 2} ${Math.max(6, Math.min(currentPhase.ball.from.y, currentPhase.ball.y) - 13)} ${currentPhase.ball.x} ${currentPhase.ball.y}`}
+                fill="none"
+                stroke="#fde047"
+                strokeWidth="1.35"
+                strokeDasharray="2.5,2"
+                markerEnd="url(#ball-arrow)"
+                style={{ filter: 'drop-shadow(0 1px 3px rgba(0,0,0,0.65))' }}
+              />
+            </g>
           )}
 
-          {/* Target Mats / Zones / Cones */}
-          {currentPhase?.annotations?.map((ann, aIdx) => (
-            <g key={aIdx} transform={`translate(${ann.x}, ${ann.y})`}>
-              <rect
-                x="-12"
-                y="-4"
-                width="24"
-                height="8"
-                rx="4"
-                fill="rgba(15, 23, 42, 0.9)"
-                stroke="#f59e0b"
-                strokeWidth="0.6"
-                style={{ filter: 'drop-shadow(0 2px 5px rgba(0,0,0,0.6))' }}
-              />
-              <text x="0" y="1.2" fill="#fef3c7" fontSize="2.2" fontWeight="800" textAnchor="middle">
-                {ann.text}
-              </text>
-            </g>
-          ))}
+          {/* Court Callout Annotations (Auto-sized so text never clips!) */}
+          {currentPhase?.annotations?.map((ann, aIdx) => {
+            const textStr = ann.text || '';
+            const pillW = Math.min(68, Math.max(24, textStr.length * 1.55 + 6));
+            const clampedX = Math.min(95 - pillW / 2, Math.max(5 + pillW / 2, ann.x));
+            const clampedY = Math.min(92, Math.max(8, ann.y));
+            return (
+              <g key={`ann-${aIdx}`} transform={`translate(${clampedX}, ${clampedY})`} style={{ pointerEvents: 'none' }}>
+                <rect
+                  x={-pillW / 2}
+                  y="-3.8"
+                  width={pillW}
+                  height="7.4"
+                  rx="3.7"
+                  fill="rgba(9, 14, 26, 0.92)"
+                  stroke="#fbbf24"
+                  strokeWidth="0.65"
+                  style={{ filter: 'drop-shadow(0 2px 5px rgba(0,0,0,0.75))' }}
+                />
+                <text x="0" y="1.1" fill="#fef3c7" fontSize="2.45" fontWeight="800" textAnchor="middle">
+                  {textStr}
+                </text>
+              </g>
+            );
+          })}
 
           {/* =========================================================================
-              ANIMATED PLAYERS WITH LIFE-LIKE EASING & ACTION BADGES
+              ANIMATED ATHLETE TOKENS (TAPPABLE ON IPAD MINI FOR ROLE SPOTLIGHT)
              ========================================================================= */}
-          {currentPhase?.players?.map((player) => (
-            <g
-              key={player.id}
-              style={{
-                transition: `transform ${transitionDuration}s cubic-bezier(0.25, 1, 0.5, 1)`
-              }}
-              transform={`translate(${player.x}, ${player.y})`}
-            >
-              {/* Player Ground Shadow */}
-              <ellipse cx="0" cy="4" rx="4.2" ry="1.8" fill="rgba(0,0,0,0.5)" />
+          {currentPhase?.players?.map((player) => {
+            const isSpotlit = spotlightPlayerId === player.id;
+            const isDimmed = spotlightPlayerId && !isSpotlit;
+            const actionStr = player.action || '';
+            const badgeW = Math.min(34, Math.max(16, actionStr.length * 1.42 + 4));
 
-              {/* Player Outer Glow Circle */}
-              <circle
-                cx="0"
-                cy="0"
-                r="4.8"
-                fill={player.color || '#3b82f6'}
-                stroke="#ffffff"
-                strokeWidth="0.9"
-                style={{ filter: 'drop-shadow(0 3px 6px rgba(0,0,0,0.7))' }}
-              />
-
-              {/* Player Jersey Number / Position */}
-              <text
-                x="0"
-                y="1.2"
-                fill="#ffffff"
-                fontSize="2.6"
-                fontWeight="900"
-                textAnchor="middle"
+            return (
+              <g
+                key={player.id}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSpotlightPlayerId(isSpotlit ? null : player.id);
+                }}
+                style={{
+                  transition: `transform ${transitionDuration}s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease`,
+                  opacity: isDimmed ? 0.32 : 1,
+                  cursor: 'pointer'
+                }}
+                transform={`translate(${player.x}, ${player.y})`}
               >
-                {player.label}
-              </text>
-
-              {/* Floating Action Status Badge above Player */}
-              {player.action && (
-                <g transform="translate(0, -6.8)">
-                  <rect
-                    x="-9"
-                    y="-2.5"
-                    width="18"
-                    height="5"
-                    rx="2.5"
-                    fill="rgba(15, 23, 42, 0.92)"
-                    stroke={player.color || '#3b82f6'}
-                    strokeWidth="0.5"
+                {/* Spotlight Halo */}
+                {isSpotlit && (
+                  <circle
+                    cx="0"
+                    cy="0"
+                    r="7.4"
+                    fill="none"
+                    stroke="#fde047"
+                    strokeWidth="1"
+                    strokeDasharray="2,1.2"
                   />
-                  <text
-                    x="0"
-                    y="1"
-                    fill="#ffffff"
-                    fontSize="1.9"
-                    fontWeight="800"
-                    textAnchor="middle"
-                  >
-                    {player.action}
-                  </text>
-                </g>
-              )}
-            </g>
-          ))}
+                )}
+
+                {/* Floor Shadow */}
+                <ellipse cx="0" cy="4.4" rx="4.6" ry="1.9" fill="rgba(0,0,0,0.52)" />
+
+                {/* Jersey Token */}
+                <circle
+                  cx="0"
+                  cy="0"
+                  r="5.2"
+                  fill={player.color || '#3b82f6'}
+                  stroke="#ffffff"
+                  strokeWidth={isSpotlit ? '1.4' : '1.05'}
+                  style={{ filter: 'drop-shadow(0 2px 5px rgba(0,0,0,0.75))' }}
+                />
+
+                {/* Label */}
+                <text
+                  x="0"
+                  y="1.25"
+                  fill="#ffffff"
+                  fontSize={String(player.label || '').length > 4 ? '2.2' : '2.75'}
+                  fontWeight="900"
+                  textAnchor="middle"
+                >
+                  {player.label}
+                </text>
+
+                {/* Action Status Pill Above Player */}
+                {actionStr && (
+                  <g transform="translate(0, -7.6)">
+                    <rect
+                      x={-badgeW / 2}
+                      y="-2.8"
+                      width={badgeW}
+                      height="5.4"
+                      rx="2.7"
+                      fill="rgba(9, 14, 26, 0.94)"
+                      stroke={player.color || '#3b82f6'}
+                      strokeWidth="0.6"
+                    />
+                    <text x="0" y="1" fill="#ffffff" fontSize="2.05" fontWeight="800" textAnchor="middle">
+                      {actionStr}
+                    </text>
+                  </g>
+                )}
+              </g>
+            );
+          })}
 
           {/* =========================================================================
-              3D ANIMATED VOLLEYBALL WITH REALISTIC FLOOR SHADOW
+              3D VOLLEYBALL WITH HEIGHT-SCALED SHADOW
              ========================================================================= */}
           {currentPhase?.ball && currentPhase.ball.visible && (
             <g
               style={{
-                transition: `transform ${transitionDuration}s cubic-bezier(0.25, 1, 0.5, 1)`
+                transition: `transform ${transitionDuration}s cubic-bezier(0.22, 1, 0.36, 1)`,
+                pointerEvents: 'none'
               }}
               transform={`translate(${currentPhase.ball.x}, ${currentPhase.ball.y})`}
             >
-              {/* Ball 3D Floor Shadow (scales with height) */}
               <ellipse
                 cx="0"
-                cy={ballHeight * 3.5}
-                rx={Math.max(1.5, 4.5 - ballHeight)}
-                ry={Math.max(0.8, 2.2 - ballHeight * 0.4)}
+                cy={ballHeight * 3.1}
+                rx={Math.max(1.6, 4.6 - ballHeight * 0.8)}
+                ry={Math.max(0.8, 2.2 - ballHeight * 0.35)}
                 fill="url(#ball-shadow)"
-                opacity={Math.max(0.3, 0.8 - ballHeight * 0.15)}
+                opacity={Math.max(0.28, 0.82 - ballHeight * 0.14)}
               />
-
-              {/* Volleyball Sphere */}
               <circle
                 cx="0"
-                cy={-ballHeight * 2}
-                r="3.2"
+                cy={-ballHeight * 1.9}
+                r="3.4"
                 fill="#ffffff"
                 stroke="#f59e0b"
-                strokeWidth="0.8"
-                style={{ filter: 'drop-shadow(0 4px 8px rgba(0,0,0,0.8))' }}
+                strokeWidth="0.85"
+                style={{ filter: 'drop-shadow(0 3px 6px rgba(0,0,0,0.8))' }}
               />
-              <circle cx="0" cy={-ballHeight * 2} r="1.4" fill="#3b82f6" />
               <path
-                d={`M -2.2 ${-ballHeight * 2} A 2.2 2.2 0 0 1 2.2 ${-ballHeight * 2}`}
+                d={`M -2.5 ${-ballHeight * 1.9 - 0.8} Q 0 ${-ballHeight * 1.9 - 2.6} 2.5 ${-ballHeight * 1.9 - 0.8}`}
+                stroke="#2563eb"
+                strokeWidth="0.85"
+                fill="none"
+              />
+              <path
+                d={`M -2.4 ${-ballHeight * 1.9 + 1} Q 0 ${-ballHeight * 1.9 + 2.5} 2.4 ${-ballHeight * 1.9 + 1}`}
                 stroke="#f59e0b"
-                strokeWidth="0.5"
+                strokeWidth="0.85"
                 fill="none"
               />
             </g>
           )}
         </svg>
 
-        {/* Live Step Watermark in Corner */}
-        <div
-          style={{
-            position: 'absolute',
-            bottom: '8px',
-            right: '10px',
-            background: 'rgba(0, 0, 0, 0.75)',
-            border: '1px solid rgba(255, 255, 255, 0.15)',
-            borderRadius: '6px',
-            padding: '0.15rem 0.55rem',
-            fontSize: '0.68rem',
-            fontWeight: 800,
-            color: '#a7f3d0'
-          }}
-        >
-          Phase {currentPhaseIndex + 1} of {phases.length}
+        {/* Corner Watermark */}
+        <div className="drill-court-step-badge">
+          Step {currentPhaseIndex + 1} / {phases.length}
         </div>
       </div>
 
       {/* =========================================================================
-          PHASE COACHING EXPLANATION BANNER
+          4. TAPPABLE PLAYER ROLE LEGEND STRIP ("WHO AM I ON THE COURT?")
          ========================================================================= */}
-      <div
-        style={{
-          background: 'rgba(15, 23, 42, 0.85)',
-          border: '1px solid rgba(59, 130, 246, 0.35)',
-          borderRadius: '12px',
-          padding: '0.65rem 0.85rem',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '0.65rem'
-        }}
-      >
-        <div
-          style={{
-            width: '28px',
-            height: '28px',
-            borderRadius: '50%',
-            background: 'rgba(59, 130, 246, 0.25)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            color: '#60a5fa',
-            flexShrink: 0
-          }}
-        >
-          <Info size={15} />
+      {currentPhase?.players?.length > 0 && (
+        <div className="drill-role-legend" aria-label="Players in this drill">
+          <span className="drill-legend-caption">Tap role to spotlight:</span>
+          {currentPhase.players.map((p) => {
+            const isSpot = spotlightPlayerId === p.id;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                className={`drill-role-chip ${isSpot ? 'active' : ''}`}
+                onClick={() => setSpotlightPlayerId(isSpot ? null : p.id)}
+                style={{
+                  borderColor: isSpot ? '#fde047' : `${p.color || '#3b82f6'}66`,
+                  background: isSpot ? `${p.color || '#3b82f6'}40` : 'rgba(15, 23, 42, 0.7)'
+                }}
+              >
+                <span
+                  className="drill-role-dot"
+                  style={{ background: p.color || '#3b82f6' }}
+                />
+                <strong>{p.label}</strong>
+                {p.role && <span className="drill-role-sub">• {p.role}</span>}
+              </button>
+            );
+          })}
+          {spotlightPlayer && (
+            <button
+              type="button"
+              className="drill-role-reset"
+              onClick={() => setSpotlightPlayerId(null)}
+            >
+              Show All
+            </button>
+          )}
         </div>
-        <div>
-          <div style={{ fontSize: '0.84rem', fontWeight: 800, color: '#f8fafc' }}>
-            {currentPhase?.name}
+      )}
+
+      {/* =========================================================================
+          5. ACTIVE PHASE COACHING NARRATIVE BANNER
+         ========================================================================= */}
+      <div className="drill-phase-banner">
+        <div className="drill-phase-banner-icon">
+          <Info size={17} />
+        </div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div className="drill-phase-banner-title">
+            {spotlightPlayer
+              ? `${spotlightPlayer.label} (${spotlightPlayer.role || 'Player'}): ${spotlightPlayer.action || 'Ready'}`
+              : currentPhase?.name}
           </div>
-          <div style={{ fontSize: '0.74rem', color: '#cbd5e1', marginTop: '0.1rem' }}>
+          <div className="drill-phase-banner-desc">
             {currentPhase?.description}
           </div>
         </div>
       </div>
 
       {/* =========================================================================
-          PLAYBACK & TIMELINE CONTROLS (PLAY / PAUSE / STEP / SPEED / LOOP)
+          6. IPAD MINI THUMB-FRIENDLY PLAYBACK TRANSPORT BAR (44PX TARGETS)
          ========================================================================= */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '0.5rem',
-          flexWrap: 'wrap'
-        }}
-      >
-        {/* Left: Play/Pause & Step Buttons */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+      <div className="drill-transport-bar">
+        <div className="drill-transport-left">
           <button
             type="button"
-            className="btn btn-secondary btn-sm"
+            className="drill-ctrl-btn"
             onClick={() => {
-              setCurrentPhaseIndex((prev) => Math.max(0, prev - 1));
+              setPhaseIndex(Math.max(0, currentPhaseIndex - 1));
               setIsPlaying(false);
             }}
             disabled={currentPhaseIndex === 0}
-            style={{ padding: '0.35rem 0.6rem' }}
             title="Previous Step"
+            aria-label="Previous Step"
           >
-            <ChevronLeft size={16} />
+            <ChevronLeft size={19} />
           </button>
 
           <button
             type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => setIsPlaying(!isPlaying)}
-            style={{
-              background: isPlaying ? '#ef4444' : 'linear-gradient(135deg, #10b981, #059669)',
-              borderColor: isPlaying ? '#ef4444' : '#10b981',
-              fontWeight: 800,
-              display: 'flex',
-              alignItems: 'center',
-              gap: '0.35rem',
-              padding: '0.35rem 0.85rem'
+            className={`drill-play-btn ${isPlaying ? 'is-playing' : ''}`}
+            onClick={() => {
+              if (!isPlaying && currentPhaseIndex === phases.length - 1 && !isLooping) {
+                setPhaseIndex(0);
+              }
+              setIsPlaying(!isPlaying);
             }}
           >
             {isPlaying ? (
               <>
-                <Pause size={14} fill="currentColor" />
+                <Pause size={16} fill="currentColor" />
                 <span>Pause</span>
               </>
             ) : (
               <>
-                <Play size={14} fill="currentColor" />
-                <span>Play Animation</span>
+                <Play size={16} fill="currentColor" />
+                <span>Play</span>
               </>
             )}
           </button>
 
           <button
             type="button"
-            className="btn btn-secondary btn-sm"
+            className="drill-ctrl-btn"
             onClick={() => {
-              setCurrentPhaseIndex((prev) => Math.min(phases.length - 1, prev + 1));
+              setPhaseIndex(Math.min(phases.length - 1, currentPhaseIndex + 1));
               setIsPlaying(false);
             }}
             disabled={currentPhaseIndex === phases.length - 1}
-            style={{ padding: '0.35rem 0.6rem' }}
             title="Next Step"
+            aria-label="Next Step"
           >
-            <ChevronRight size={16} />
+            <ChevronRight size={19} />
+          </button>
+
+          <button
+            type="button"
+            className="drill-ctrl-btn"
+            onClick={() => {
+              setPhaseIndex(0);
+              setIsPlaying(true);
+            }}
+            title="Replay from Step 1"
+            aria-label="Replay from Step 1"
+          >
+            <RotateCcw size={16} />
           </button>
         </div>
 
-        {/* Right: Speed & Loop Controls */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-          {/* Speed Selector */}
-          {[0.5, 1, 1.5].map((spd) => (
-            <button
-              key={spd}
-              type="button"
-              onClick={() => setSpeedMultiplier(spd)}
-              style={{
-                padding: '0.2rem 0.45rem',
-                borderRadius: '6px',
-                border: speedMultiplier === spd ? '1.5px solid #3b82f6' : '1px solid rgba(255, 255, 255, 0.08)',
-                background: speedMultiplier === spd ? 'rgba(59, 130, 246, 0.3)' : 'rgba(255, 255, 255, 0.03)',
-                color: speedMultiplier === spd ? '#93c5fd' : '#94a3b8',
-                fontSize: '0.72rem',
-                fontWeight: 800,
-                cursor: 'pointer'
-              }}
-            >
-              {spd}x
-            </button>
-          ))}
+        <div className="drill-transport-right">
+          <div className="drill-speed-group" role="group" aria-label="Playback speed">
+            {[
+              { val: 0.5, label: '0.5x Slow' },
+              { val: 1, label: '1x' },
+              { val: 1.5, label: '1.5x' }
+            ].map((spd) => (
+              <button
+                key={spd.val}
+                type="button"
+                className={`drill-speed-pill ${speedMultiplier === spd.val ? 'active' : ''}`}
+                onClick={() => setSpeedMultiplier(spd.val)}
+              >
+                {spd.label}
+              </button>
+            ))}
+          </div>
 
-          {/* Loop Button */}
           <button
             type="button"
+            className={`drill-loop-pill ${isLooping ? 'active' : ''}`}
             onClick={() => setIsLooping(!isLooping)}
-            style={{
-              padding: '0.25rem 0.5rem',
-              borderRadius: '6px',
-              border: isLooping ? '1.5px solid #10b981' : '1px solid rgba(255, 255, 255, 0.08)',
-              background: isLooping ? 'rgba(16, 185, 129, 0.25)' : 'rgba(255, 255, 255, 0.03)',
-              color: isLooping ? '#6ee7b7' : '#64748b',
-              fontSize: '0.72rem',
-              fontWeight: 800,
-              display: 'flex',
-              alignItems: 'center',
-              gap: '0.25rem',
-              cursor: 'pointer'
-            }}
-            title={isLooping ? 'Auto-Loop is ON' : 'Loop is OFF'}
+            title={isLooping ? 'Auto-Loop ON' : 'Auto-Loop OFF'}
           >
-            <Repeat size={12} />
+            <Repeat size={14} />
             <span>Loop</span>
           </button>
         </div>

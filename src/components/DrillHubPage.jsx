@@ -39,20 +39,39 @@ import {
   ClipboardList,
   Timer,
   FileText,
-  Type
+  Type,
+  Cloud,
+  RefreshCw,
+  Save,
+  FolderOpen
 } from 'lucide-react';
 import {
   DRILL_CATEGORIES,
   VOLLEYBALL_DRILLS,
   PRACTICE_PLAN_TEMPLATES,
-  drillStorage
+  drillStorage,
+  normalizePracticePlanItems
 } from '../services/drillsData';
 import { soundEffectsService } from '../services/soundEffectsService';
 import DrillAnimationPlayer from './DrillAnimationPlayer';
 import '../styles/drills.css';
 import '../styles/whiteboard.css';
 
-export default function DrillHubPage({ onBack, onNavigateToWhiteboard }) {
+export default function DrillHubPage({
+  onBack,
+  onNavigateToWhiteboard,
+  practicePlan: externalPracticePlan,
+  onUpdatePracticePlan,
+  savedPracticePlans: externalSavedPlans,
+  onUpdateSavedPracticePlans,
+  favoriteIds: externalFavoriteIds,
+  onUpdateFavorites,
+  user,
+  syncStatus = 'synced',
+  lastSyncTime = '',
+  onManualSync,
+  onOpenAuth
+}) {
   const [activeCategory, setActiveCategory] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [difficultyFilter, setDifficultyFilter] = useState('all');
@@ -77,11 +96,58 @@ export default function DrillHubPage({ onBack, onNavigateToWhiteboard }) {
   const [checkedSteps, setCheckedSteps] = useState({}); // { [drillId]: number[] }
   const [activeGuideTab, setActiveGuideTab] = useState('howto'); // 'howto' | 'coaching' | 'timer' | 'sheet'
 
-  // Persisted Favorites & Practice Plan
-  const [favoriteIds, setFavoriteIds] = useState(() => drillStorage.getFavorites());
-  const [practicePlan, setPracticePlan] = useState(() => drillStorage.getPracticePlan());
+  // Persisted & Cloud-Synced Favorites & Practice Plan
+  const [localFavoriteIds, setLocalFavoriteIds] = useState(() => drillStorage.getFavorites());
+  const [localPracticePlan, setLocalPracticePlan] = useState(() => drillStorage.getPracticePlan());
+  const [localSavedPlans, setLocalSavedPlans] = useState(() => drillStorage.getSavedPracticePlans());
+  const [newPresetName, setNewPresetName] = useState('');
   const [isPlanDrawerOpen, setIsPlanDrawerOpen] = useState(false);
   const [activePlanStepIdx, setActivePlanStepIdx] = useState(null); // Live Practice Session Runner index
+
+  const favoriteIds = Array.isArray(externalFavoriteIds) ? externalFavoriteIds : localFavoriteIds;
+  const practicePlan = Array.isArray(externalPracticePlan)
+    ? externalPracticePlan
+    : localPracticePlan;
+  const savedPracticePlans = Array.isArray(externalSavedPlans)
+    ? externalSavedPlans
+    : localSavedPlans;
+
+  const setFavoriteIds = (updater) => {
+    if (onUpdateFavorites) {
+      onUpdateFavorites(updater);
+    } else {
+      setLocalFavoriteIds((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        drillStorage.saveFavorites(next);
+        return next;
+      });
+    }
+  };
+
+  const setPracticePlan = (updater) => {
+    if (onUpdatePracticePlan) {
+      onUpdatePracticePlan(updater);
+    } else {
+      setLocalPracticePlan((prev) => {
+        const rawNext = typeof updater === 'function' ? updater(prev) : updater;
+        const norm = normalizePracticePlanItems(rawNext);
+        drillStorage.savePracticePlan(norm);
+        return norm;
+      });
+    }
+  };
+
+  const setSavedPracticePlans = (updater) => {
+    if (onUpdateSavedPracticePlans) {
+      onUpdateSavedPracticePlans(updater);
+    } else {
+      setLocalSavedPlans((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        drillStorage.saveSavedPracticePlans(next);
+        return next;
+      });
+    }
+  };
 
   // Live Gym Countdown Timer & Drill Scoreboard
   const [timerSecondsLeft, setTimerSecondsLeft] = useState(600);
@@ -91,14 +157,6 @@ export default function DrillHubPage({ onBack, onNavigateToWhiteboard }) {
   const [repStreak, setRepStreak] = useState(0);
 
   const detailTopRef = useRef(null);
-
-  useEffect(() => {
-    drillStorage.saveFavorites(favoriteIds);
-  }, [favoriteIds]);
-
-  useEffect(() => {
-    drillStorage.savePracticePlan(practicePlan);
-  }, [practicePlan]);
 
   // Filtered drills
   const filteredDrills = useMemo(() => {
@@ -1827,9 +1885,70 @@ export default function DrillHubPage({ onBack, onNavigateToWhiteboard }) {
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
             <div>
-              <div style={{ fontSize: '1.02rem', fontWeight: 900, color: '#f8fafc', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+              <div style={{ fontSize: '1.02rem', fontWeight: 900, color: '#f8fafc', display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
                 <ListOrdered size={18} color="#10b981" />
-                <span>Practice Plan Builder (Auto-Saved)</span>
+                <span>Practice Plan Builder</span>
+                {user?.uid ? (
+                  <span
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.3rem',
+                      fontSize: '0.7rem',
+                      fontWeight: 800,
+                      padding: '0.16rem 0.55rem',
+                      borderRadius: '999px',
+                      background:
+                        syncStatus === 'syncing'
+                          ? 'rgba(59, 130, 246, 0.2)'
+                          : syncStatus === 'error'
+                          ? 'rgba(239, 68, 68, 0.2)'
+                          : 'rgba(16, 185, 129, 0.18)',
+                      border:
+                        syncStatus === 'syncing'
+                          ? '1px solid rgba(59, 130, 246, 0.45)'
+                          : syncStatus === 'error'
+                          ? '1px solid rgba(239, 68, 68, 0.45)'
+                          : '1px solid rgba(16, 185, 129, 0.45)',
+                      color:
+                        syncStatus === 'syncing'
+                          ? '#93c5fd'
+                          : syncStatus === 'error'
+                          ? '#fca5a5'
+                          : '#6ee7b7'
+                    }}
+                  >
+                    <Cloud size={12} />
+                    <span>
+                      {syncStatus === 'syncing'
+                        ? 'Syncing across devices...'
+                        : syncStatus === 'error'
+                        ? 'Offline (Saved locally)'
+                        : `Synced Across Devices${lastSyncTime ? ` • ${lastSyncTime}` : ''}`}
+                    </span>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onOpenAuth && onOpenAuth()}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.3rem',
+                      fontSize: '0.7rem',
+                      fontWeight: 800,
+                      padding: '0.18rem 0.6rem',
+                      borderRadius: '999px',
+                      background: 'rgba(245, 158, 11, 0.2)',
+                      border: '1px solid rgba(245, 158, 11, 0.5)',
+                      color: '#fde68a',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <Cloud size={12} />
+                    <span>Sign in to sync across devices</span>
+                  </button>
+                )}
               </div>
               <div style={{ fontSize: '0.76rem', color: '#a7f3d0', marginTop: '0.1rem' }}>
                 {planEntries.length} Drills • Total Session Time: <strong>{totalPlanMinutes} Minutes</strong>
@@ -1837,6 +1956,18 @@ export default function DrillHubPage({ onBack, onNavigateToWhiteboard }) {
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+              {user?.uid && onManualSync && (
+                <button
+                  type="button"
+                  className="drill-stepper-btn"
+                  onClick={() => onManualSync({ pullOnly: true })}
+                  title="Pull latest practice plan from cloud"
+                >
+                  <RefreshCw size={14} className={syncStatus === 'syncing' ? 'animate-spin' : ''} />
+                  <span>Refresh Cloud</span>
+                </button>
+              )}
+
               {planEntries.length > 0 && (
                 <button
                   type="button"
@@ -1896,6 +2027,123 @@ export default function DrillHubPage({ onBack, onNavigateToWhiteboard }) {
               </button>
             </div>
           </div>
+
+          {/* Save Current Practice Plan as Named Cloud Preset + Saved Plans Strip */}
+          {(planEntries.length > 0 || savedPracticePlans.length > 0) && (
+            <div
+              style={{
+                background: 'rgba(15, 23, 42, 0.85)',
+                border: '1px solid rgba(255, 255, 255, 0.08)',
+                borderRadius: '12px',
+                padding: '0.65rem 0.8rem',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.5rem'
+              }}
+            >
+              {planEntries.length > 0 && (
+                <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <input
+                    type="text"
+                    className="form-control"
+                    placeholder="Save plan name (e.g. Tuesday Serve & Pass)..."
+                    value={newPresetName}
+                    onChange={(e) => setNewPresetName(e.target.value)}
+                    style={{ flex: '1 1 200px', minHeight: '36px', fontSize: '0.8rem', padding: '0.3rem 0.65rem' }}
+                  />
+                  <button
+                    type="button"
+                    className="drill-stepper-btn"
+                    onClick={() => {
+                      const cleanTitle =
+                        newPresetName.trim() ||
+                        `Practice Plan (${new Date().toLocaleDateString([], { month: 'short', day: 'numeric' })})`;
+                      const preset = {
+                        id: `saved-plan-${Date.now()}`,
+                        name: cleanTitle,
+                        items: practicePlan,
+                        totalMinutes: totalPlanMinutes,
+                        createdAt: new Date().toISOString()
+                      };
+                      setSavedPracticePlans((prev) => [preset, ...prev]);
+                      setNewPresetName('');
+                    }}
+                    style={{ background: 'rgba(59, 130, 246, 0.25)', borderColor: '#3b82f6', color: '#bfdbfe' }}
+                  >
+                    <Save size={14} />
+                    <span>Save Named Plan</span>
+                  </button>
+                </div>
+              )}
+
+              {savedPracticePlans.length > 0 && (
+                <div>
+                  <div style={{ fontSize: '0.69rem', fontWeight: 800, color: '#93c5fd', marginBottom: '0.3rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                    <FolderOpen size={12} />
+                    <span>SAVED TEAM PRACTICE PLANS (SYNCED ACROSS DEVICES):</span>
+                  </div>
+                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                    {savedPracticePlans.map((sp) => (
+                      <div
+                        key={sp.id}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.35rem',
+                          background: 'rgba(37, 99, 235, 0.18)',
+                          border: '1px solid rgba(96, 165, 250, 0.45)',
+                          borderRadius: '999px',
+                          padding: '0.22rem 0.35rem 0.22rem 0.7rem'
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const items = normalizePracticePlanItems(sp.items || []);
+                            setPracticePlan(items);
+                            if (items[0]) {
+                              setSelectedDrillId(items[0].id);
+                            }
+                          }}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            color: '#f8fafc',
+                            fontSize: '0.75rem',
+                            fontWeight: 800,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          {sp.name} ({sp.items?.length || 0})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSavedPracticePlans((prev) => prev.filter((p) => p.id !== sp.id))
+                          }
+                          style={{
+                            background: 'rgba(239, 68, 68, 0.2)',
+                            border: 'none',
+                            borderRadius: '50%',
+                            width: '20px',
+                            height: '20px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            color: '#fca5a5',
+                            cursor: 'pointer'
+                          }}
+                          title="Delete saved plan"
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* 1-Tap Ready-to-Run Practice Templates */}
           <div>

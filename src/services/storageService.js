@@ -1,3 +1,5 @@
+import { drillStorage, normalizePracticePlanItems } from './drillsData';
+
 const ROSTER_STORAGE_KEY = 'gostandoverthere_volleyball_roster_v1';
 const TEAM_SETTINGS_KEY = 'gostandoverthere_team_settings_v1';
 const MATCH_STATE_KEY = 'gostandoverthere_match_state_v1';
@@ -965,6 +967,30 @@ export const storageService = {
     }
   },
 
+  getPracticePlan() {
+    return drillStorage.getPracticePlan();
+  },
+
+  savePracticePlan(planItems) {
+    drillStorage.savePracticePlan(normalizePracticePlanItems(planItems));
+  },
+
+  getSavedPracticePlans() {
+    return drillStorage.getSavedPracticePlans();
+  },
+
+  saveSavedPracticePlans(plans) {
+    drillStorage.saveSavedPracticePlans(plans);
+  },
+
+  getFavoriteDrills() {
+    return drillStorage.getFavorites();
+  },
+
+  saveFavoriteDrills(ids) {
+    drillStorage.saveFavorites(ids);
+  },
+
   getFullTeamBundle(teamId = null) {
     const targetId = teamId || this.getActiveTeamId();
     return {
@@ -976,6 +1002,9 @@ export const storageService = {
       matchHistory: this.getMatchHistory(),
       daySchedule: this.getDaySchedule(),
       savedLineups: this.getSavedLineups(),
+      practicePlan: this.getPracticePlan(),
+      savedPracticePlans: this.getSavedPracticePlans(),
+      favoriteDrills: this.getFavoriteDrills(),
       updatedAt: new Date().toISOString()
     };
   },
@@ -989,6 +1018,9 @@ export const storageService = {
     if (Array.isArray(bundle.matchHistory)) this.saveMatchHistory(bundle.matchHistory);
     if (Array.isArray(bundle.daySchedule)) this.saveDaySchedule(bundle.daySchedule);
     if (Array.isArray(bundle.savedLineups)) this.saveSavedLineups(bundle.savedLineups);
+    if (Array.isArray(bundle.practicePlan)) this.savePracticePlan(bundle.practicePlan);
+    if (Array.isArray(bundle.savedPracticePlans)) this.saveSavedPracticePlans(bundle.savedPracticePlans);
+    if (Array.isArray(bundle.favoriteDrills)) this.saveFavoriteDrills(bundle.favoriteDrills);
     if (bundle.teamId) this.setActiveTeamId(bundle.teamId);
   },
 

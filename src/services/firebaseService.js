@@ -434,6 +434,28 @@ export const firebaseService = {
         updatedByName: userDisplayName
       };
 
+      if (Array.isArray(teamData.daySchedule)) {
+        payload.daySchedule = teamData.daySchedule;
+      }
+      if (Array.isArray(teamData.savedLineups)) {
+        payload.savedLineups = teamData.savedLineups;
+      }
+      if (Array.isArray(teamData.practicePlan)) {
+        payload.practicePlan = teamData.practicePlan;
+      } else if (Array.isArray(existingData.practicePlan)) {
+        payload.practicePlan = existingData.practicePlan;
+      }
+      if (Array.isArray(teamData.savedPracticePlans)) {
+        payload.savedPracticePlans = teamData.savedPracticePlans;
+      } else if (Array.isArray(existingData.savedPracticePlans)) {
+        payload.savedPracticePlans = existingData.savedPracticePlans;
+      }
+      if (Array.isArray(teamData.favoriteDrills)) {
+        payload.favoriteDrills = teamData.favoriteDrills;
+      } else if (Array.isArray(existingData.favoriteDrills)) {
+        payload.favoriteDrills = existingData.favoriteDrills;
+      }
+
       if (teamData.lastScoreEvent !== undefined) {
         payload.lastScoreEvent = teamData.lastScoreEvent;
       }
@@ -442,6 +464,9 @@ export const firebaseService = {
       }
       if (teamData.lastRosterEvent !== undefined) {
         payload.lastRosterEvent = teamData.lastRosterEvent;
+      }
+      if (teamData.lastPracticePlanEvent !== undefined) {
+        payload.lastPracticePlanEvent = teamData.lastPracticePlanEvent;
       }
 
       // Write full collaborative squad to /teams/{teamId}
@@ -602,6 +627,66 @@ export const firebaseService = {
       return { success: true, roster: updatedRoster, lastRosterEvent };
     } catch (e) {
       console.warn('deleteRosterPlayer error:', e);
+      return { success: false, error: e.message };
+    }
+  },
+
+  /**
+   * Dedicated instant merge write for Practice Plans, Saved Plan Presets, and Favorite Drills.
+   * Ensures immediate cross-device sync (Laptop <-> iPad Mini <-> Phone) without clobbering.
+   */
+  async saveTeamPracticeData(teamId, user, practiceUpdates = {}, deviceId = null) {
+    if (!teamId || !user?.uid) {
+      return { success: false, error: 'Team ID and signed-in user required' };
+    }
+
+    const db = this.getDbInstance();
+    const now = new Date().toISOString();
+    const callerName = user?.displayName || user?.email?.split('@')[0] || 'Coach';
+
+    if (!db || !this.isConfigured()) {
+      const existing = this._mockFetchTeamData(user.uid, teamId);
+      return this._mockSyncTeam(user.uid, teamId, {
+        ...(existing.data || {}),
+        ...practiceUpdates,
+        updatedAt: now,
+        updatedByDeviceId: deviceId
+      });
+    }
+
+    try {
+      const sharedTeamDocRef = doc(db, 'teams', teamId);
+      const mergeDoc = {
+        updatedAt: now,
+        updatedBy: user.uid,
+        updatedByDeviceId: deviceId || null,
+        updatedByName: callerName,
+        lastPracticePlanEvent: {
+          id: `pp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          callerName,
+          callerUid: user.uid,
+          callerDeviceId: deviceId || null,
+          drillCount: Array.isArray(practiceUpdates.practicePlan)
+            ? practiceUpdates.practicePlan.length
+            : undefined,
+          timestamp: now
+        }
+      };
+
+      if (Array.isArray(practiceUpdates.practicePlan)) {
+        mergeDoc.practicePlan = practiceUpdates.practicePlan;
+      }
+      if (Array.isArray(practiceUpdates.savedPracticePlans)) {
+        mergeDoc.savedPracticePlans = practiceUpdates.savedPracticePlans;
+      }
+      if (Array.isArray(practiceUpdates.favoriteDrills)) {
+        mergeDoc.favoriteDrills = practiceUpdates.favoriteDrills;
+      }
+
+      await setDoc(sharedTeamDocRef, mergeDoc, { merge: true });
+      return { success: true };
+    } catch (e) {
+      console.warn('saveTeamPracticeData error:', e);
       return { success: false, error: e.message };
     }
   },

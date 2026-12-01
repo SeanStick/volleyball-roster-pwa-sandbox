@@ -94,24 +94,28 @@ export const PRACTICE_PLAN_TEMPLATES = [
 ];
 
 const PRACTICE_PLAN_STORAGE_KEY = 'gostandoverthere_practice_plan_v2';
+const SAVED_PRACTICE_PLANS_STORAGE_KEY = 'gostandoverthere_saved_practice_plans_v1';
 const FAVORITE_DRILLS_STORAGE_KEY = 'gostandoverthere_favorite_drills_v1';
+
+export const normalizePracticePlanItems = (parsed) => {
+  if (!Array.isArray(parsed)) return [];
+  return parsed
+    .map((item) =>
+      typeof item === 'string'
+        ? { id: item, customMinutes: null }
+        : item && item.id
+        ? { id: item.id, customMinutes: item.customMinutes || null }
+        : null
+    )
+    .filter(Boolean);
+};
 
 export const drillStorage = {
   getPracticePlan() {
     try {
       const raw = localStorage.getItem(PRACTICE_PLAN_STORAGE_KEY);
       if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [];
-      return parsed
-        .map((item) =>
-          typeof item === 'string'
-            ? { id: item, customMinutes: null }
-            : item && item.id
-            ? { id: item.id, customMinutes: item.customMinutes || null }
-            : null
-        )
-        .filter(Boolean);
+      return normalizePracticePlanItems(JSON.parse(raw));
     } catch {
       return [];
     }
@@ -119,7 +123,32 @@ export const drillStorage = {
 
   savePracticePlan(items) {
     try {
-      localStorage.setItem(PRACTICE_PLAN_STORAGE_KEY, JSON.stringify(items));
+      localStorage.setItem(
+        PRACTICE_PLAN_STORAGE_KEY,
+        JSON.stringify(normalizePracticePlanItems(items))
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  },
+
+  getSavedPracticePlans() {
+    try {
+      const raw = localStorage.getItem(SAVED_PRACTICE_PLANS_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  },
+
+  saveSavedPracticePlans(plans) {
+    try {
+      localStorage.setItem(
+        SAVED_PRACTICE_PLANS_STORAGE_KEY,
+        JSON.stringify(Array.isArray(plans) ? plans : [])
+      );
     } catch {
       // Ignore storage quota errors
     }
@@ -138,7 +167,10 @@ export const drillStorage = {
 
   saveFavorites(ids) {
     try {
-      localStorage.setItem(FAVORITE_DRILLS_STORAGE_KEY, JSON.stringify(ids));
+      localStorage.setItem(
+        FAVORITE_DRILLS_STORAGE_KEY,
+        JSON.stringify(Array.isArray(ids) ? ids : [])
+      );
     } catch {
       // Ignore storage quota errors
     }

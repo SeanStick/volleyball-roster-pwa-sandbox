@@ -26,28 +26,60 @@ import {
 import {
   DRILL_CATEGORIES,
   VOLLEYBALL_DRILLS,
-  drillStorage
+  drillStorage,
+  normalizePracticePlanItems
 } from '../services/drillsData';
 import DrillAnimationPlayer from './DrillAnimationPlayer';
 import '../styles/drills.css';
 
-export default function DrillCenterModal({ isOpen, onClose }) {
+export default function DrillCenterModal({
+  isOpen,
+  onClose,
+  practicePlan: externalPracticePlan,
+  onUpdatePracticePlan,
+  favoriteIds: externalFavoriteIds,
+  onUpdateFavorites
+}) {
   const [activeCategory, setActiveCategory] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [difficultyFilter, setDifficultyFilter] = useState('all');
   const [selectedDrillId, setSelectedDrillId] = useState(null);
   const [syncedPhaseIndex, setSyncedPhaseIndex] = useState(0);
-  const [practicePlan, setPracticePlan] = useState(() => drillStorage.getPracticePlan());
-  const [favoriteIds, setFavoriteIds] = useState(() => drillStorage.getFavorites());
+  const [localPracticePlan, setLocalPracticePlan] = useState(() => drillStorage.getPracticePlan());
+  const [localFavoriteIds, setLocalFavoriteIds] = useState(() => drillStorage.getFavorites());
   const [isPlanDrawerOpen, setIsPlanDrawerOpen] = useState(false);
 
-  useEffect(() => {
-    drillStorage.savePracticePlan(practicePlan);
-  }, [practicePlan]);
+  const practicePlan = Array.isArray(externalPracticePlan)
+    ? externalPracticePlan
+    : localPracticePlan;
+  const favoriteIds = Array.isArray(externalFavoriteIds)
+    ? externalFavoriteIds
+    : localFavoriteIds;
 
-  useEffect(() => {
-    drillStorage.saveFavorites(favoriteIds);
-  }, [favoriteIds]);
+  const setPracticePlan = (updater) => {
+    if (onUpdatePracticePlan) {
+      onUpdatePracticePlan(updater);
+    } else {
+      setLocalPracticePlan((prev) => {
+        const rawNext = typeof updater === 'function' ? updater(prev) : updater;
+        const norm = normalizePracticePlanItems(rawNext);
+        drillStorage.savePracticePlan(norm);
+        return norm;
+      });
+    }
+  };
+
+  const setFavoriteIds = (updater) => {
+    if (onUpdateFavorites) {
+      onUpdateFavorites(updater);
+    } else {
+      setLocalFavoriteIds((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        drillStorage.saveFavorites(next);
+        return next;
+      });
+    }
+  };
 
   const filteredDrills = useMemo(() => {
     return VOLLEYBALL_DRILLS.filter((d) => {

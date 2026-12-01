@@ -54,6 +54,7 @@ import NotificationSettingsModal from './components/NotificationSettingsModal';
 import AutoSubConfirmModal from './components/AutoSubConfirmModal';
 import GeminiCoachModal from './components/GeminiCoachModal';
 import { storageService, DEFAULT_TEAM_ID } from './services/storageService';
+import { normalizePracticePlanItems } from './services/drillsData';
 import { notificationService } from './services/notificationService';
 import { soundEffectsService } from './services/soundEffectsService';
 import { firebaseService } from './services/firebaseService';
@@ -103,6 +104,9 @@ export default function App() {
   const [isGymHudOpen, setIsGymHudOpen] = useState(false);
   const [isPlayingTimeOpen, setIsPlayingTimeOpen] = useState(false);
   const [savedLineupPresets, setSavedLineupPresets] = useState(() => storageService.getSavedLineups());
+  const [practicePlan, setPracticePlan] = useState(() => storageService.getPracticePlan());
+  const [savedPracticePlans, setSavedPracticePlans] = useState(() => storageService.getSavedPracticePlans());
+  const [favoriteDrills, setFavoriteDrills] = useState(() => storageService.getFavoriteDrills());
   const [isFirebaseSettingsModalOpen, setIsFirebaseSettingsModalOpen] = useState(false);
   const [isPlayerModalOpen, setIsPlayerModalOpen] = useState(false);
   const [playerToEdit, setPlayerToEdit] = useState(null);
@@ -197,6 +201,7 @@ export default function App() {
   const lastSeenScoreEventIdRef = useRef(null);
   const lastSeenTimeoutEventIdRef = useRef(null);
   const lastSeenRosterEventIdRef = useRef(null);
+  const lastSeenPracticeEventIdRef = useRef(null);
   const syncChannelRef = useRef(null);
   const lastScoreStateRef = useRef({
     ourScore: matchStats?.ourScore ?? 0,
@@ -239,6 +244,9 @@ export default function App() {
       matchHistory,
       daySchedule,
       savedLineups: savedLineupPresets,
+      practicePlan,
+      savedPracticePlans,
+      favoriteDrills,
       updatedAt: now,
       updatedByDeviceId: currentDeviceId,
       ...bundleOverrides
@@ -256,7 +264,7 @@ export default function App() {
       console.error('Immediate sync error:', err);
       setSyncStatus('error');
     });
-  }, [user, activeTeamId, teams, teamSettings, roster, lineup, startingLineup, rotation, phase, liberoExchanges, liberoServingRotation, subHistory, maxSubs, enforcePositionLock, matchStats, matchHistory, daySchedule, savedLineupPresets, currentDeviceId]);
+  }, [user, activeTeamId, teams, teamSettings, roster, lineup, startingLineup, rotation, phase, liberoExchanges, liberoServingRotation, subHistory, maxSubs, enforcePositionLock, matchStats, matchHistory, daySchedule, savedLineupPresets, practicePlan, savedPracticePlans, favoriteDrills, currentDeviceId]);
 
   // -------------------------------------------------------------
   // Check URL Join Invite Parameter on Startup (?join=VB-CODE)
@@ -344,6 +352,51 @@ export default function App() {
               }
               if (targetCloudTeam.matchStats) setMatchStats(targetCloudTeam.matchStats);
               if (Array.isArray(targetCloudTeam.matchHistory)) setMatchHistory(targetCloudTeam.matchHistory);
+              if (Array.isArray(targetCloudTeam.daySchedule)) {
+                setDaySchedule(targetCloudTeam.daySchedule);
+                storageService.saveDaySchedule(targetCloudTeam.daySchedule);
+              }
+              if (Array.isArray(targetCloudTeam.savedLineups)) {
+                setSavedLineupPresets(targetCloudTeam.savedLineups);
+                storageService.saveSavedLineups(targetCloudTeam.savedLineups);
+              }
+
+              // Hydrate Practice Plan, Saved Plan Presets & Favorite Drills (or backfill cloud if local has pre-existing plan)
+              const localPlan = storageService.getPracticePlan();
+              const localSavedPlans = storageService.getSavedPracticePlans();
+              const localFavs = storageService.getFavoriteDrills();
+              const backfillUpdates = {};
+
+              if (Array.isArray(targetCloudTeam.practicePlan)) {
+                const normalized = normalizePracticePlanItems(targetCloudTeam.practicePlan);
+                setPracticePlan(normalized);
+                storageService.savePracticePlan(normalized);
+              } else if (localPlan.length > 0) {
+                backfillUpdates.practicePlan = localPlan;
+              }
+
+              if (Array.isArray(targetCloudTeam.savedPracticePlans)) {
+                setSavedPracticePlans(targetCloudTeam.savedPracticePlans);
+                storageService.saveSavedPracticePlans(targetCloudTeam.savedPracticePlans);
+              } else if (localSavedPlans.length > 0) {
+                backfillUpdates.savedPracticePlans = localSavedPlans;
+              }
+
+              if (Array.isArray(targetCloudTeam.favoriteDrills)) {
+                setFavoriteDrills(targetCloudTeam.favoriteDrills);
+                storageService.saveFavoriteDrills(targetCloudTeam.favoriteDrills);
+              } else if (localFavs.length > 0) {
+                backfillUpdates.favoriteDrills = localFavs;
+              }
+
+              if (Object.keys(backfillUpdates).length > 0) {
+                firebaseService.saveTeamPracticeData(
+                  targetCloudTeam.id,
+                  currentUser,
+                  backfillUpdates,
+                  currentDeviceId
+                ).catch(() => {});
+              }
             }
           } else {
             // True first-time user login: upload initial team bundle to cloud
@@ -438,6 +491,23 @@ export default function App() {
             message: actionText,
             type: 'new_point'
           });
+        }
+
+        // Instant local cross-tab practice plan sync
+        if (data.type === 'practice_plan_updated') {
+          if (Array.isArray(data.practicePlan)) {
+            const norm = normalizePracticePlanItems(data.practicePlan);
+            setPracticePlan(norm);
+            storageService.savePracticePlan(norm);
+          }
+          if (Array.isArray(data.savedPracticePlans)) {
+            setSavedPracticePlans(data.savedPracticePlans);
+            storageService.saveSavedPracticePlans(data.savedPracticePlans);
+          }
+          if (Array.isArray(data.favoriteDrills)) {
+            setFavoriteDrills(data.favoriteDrills);
+            storageService.saveFavoriteDrills(data.favoriteDrills);
+          }
         }
       };
 
@@ -712,6 +782,36 @@ export default function App() {
           storageService.saveSavedLineups(cloudTeam.savedLineups);
         }
 
+        // 7b. Practice Plan, Saved Practice Plans & Favorite Drills (Cross-Device Sync)
+        if (Array.isArray(cloudTeam.practicePlan)) {
+          const normalizedPlan = normalizePracticePlanItems(cloudTeam.practicePlan);
+          setPracticePlan(normalizedPlan);
+          storageService.savePracticePlan(normalizedPlan);
+        }
+        if (Array.isArray(cloudTeam.savedPracticePlans)) {
+          setSavedPracticePlans(cloudTeam.savedPracticePlans);
+          storageService.saveSavedPracticePlans(cloudTeam.savedPracticePlans);
+        }
+        if (Array.isArray(cloudTeam.favoriteDrills)) {
+          setFavoriteDrills(cloudTeam.favoriteDrills);
+          storageService.saveFavoriteDrills(cloudTeam.favoriteDrills);
+        }
+
+        if (cloudTeam.lastPracticePlanEvent) {
+          const ppEvt = cloudTeam.lastPracticePlanEvent;
+          if (ppEvt.id && ppEvt.id !== lastSeenPracticeEventIdRef.current) {
+            lastSeenPracticeEventIdRef.current = ppEvt.id;
+            const isRecent = (Date.now() - new Date(ppEvt.timestamp || 0).getTime()) < 120000;
+            if (isRecent && ppEvt.drillCount !== undefined) {
+              setSyncToast({
+                title: `🏐 Practice Plan Synced`,
+                message: `${ppEvt.callerName || 'Coach'} updated today's plan (${ppEvt.drillCount} drill${ppEvt.drillCount === 1 ? '' : 's'})`,
+                type: 'new_match'
+              });
+            }
+          }
+        }
+
         // 8. Share Code & Members
         if (cloudTeam.shareCode) {
           setTeams(prevTeams => prevTeams.map(t => t.id === cloudTeam.id ? { ...t, shareCode: cloudTeam.shareCode, members: cloudTeam.members || t.members } : t));
@@ -802,6 +902,11 @@ export default function App() {
       },
       matchStats,
       matchHistory,
+      daySchedule,
+      savedLineups: savedLineupPresets,
+      practicePlan,
+      savedPracticePlans,
+      favoriteDrills,
       updatedAt: new Date().toISOString(),
       updatedByDeviceId: currentDeviceId
     };
@@ -821,6 +926,11 @@ export default function App() {
     enforcePositionLock,
     matchStats,
     matchHistory,
+    daySchedule,
+    savedLineupPresets,
+    practicePlan,
+    savedPracticePlans,
+    favoriteDrills,
     activeTeamId,
     performCloudAutoSync,
     currentDeviceId
@@ -1099,6 +1209,33 @@ export default function App() {
         }
         if (d.matchStats) setMatchStats(d.matchStats);
         if (Array.isArray(d.matchHistory)) setMatchHistory(d.matchHistory);
+        if (Array.isArray(d.daySchedule)) {
+          setDaySchedule(d.daySchedule);
+          storageService.saveDaySchedule(d.daySchedule);
+        }
+        if (Array.isArray(d.savedLineups)) {
+          setSavedLineupPresets(d.savedLineups);
+          storageService.saveSavedLineups(d.savedLineups);
+        }
+        if (Array.isArray(d.practicePlan)) {
+          const norm = normalizePracticePlanItems(d.practicePlan);
+          setPracticePlan(norm);
+          storageService.savePracticePlan(norm);
+        } else {
+          setPracticePlan([]);
+          storageService.savePracticePlan([]);
+        }
+        if (Array.isArray(d.savedPracticePlans)) {
+          setSavedPracticePlans(d.savedPracticePlans);
+          storageService.saveSavedPracticePlans(d.savedPracticePlans);
+        } else {
+          setSavedPracticePlans([]);
+          storageService.saveSavedPracticePlans([]);
+        }
+        if (Array.isArray(d.favoriteDrills)) {
+          setFavoriteDrills(d.favoriteDrills);
+          storageService.saveFavoriteDrills(d.favoriteDrills);
+        }
         setSyncStatus('synced');
         setLastSyncTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
         return;
@@ -1251,6 +1388,27 @@ export default function App() {
       }
       if (joined.matchStats) setMatchStats(joined.matchStats);
       if (Array.isArray(joined.matchHistory)) setMatchHistory(joined.matchHistory);
+      if (Array.isArray(joined.daySchedule)) {
+        setDaySchedule(joined.daySchedule);
+        storageService.saveDaySchedule(joined.daySchedule);
+      }
+      if (Array.isArray(joined.savedLineups)) {
+        setSavedLineupPresets(joined.savedLineups);
+        storageService.saveSavedLineups(joined.savedLineups);
+      }
+      if (Array.isArray(joined.practicePlan)) {
+        const norm = normalizePracticePlanItems(joined.practicePlan);
+        setPracticePlan(norm);
+        storageService.savePracticePlan(norm);
+      }
+      if (Array.isArray(joined.savedPracticePlans)) {
+        setSavedPracticePlans(joined.savedPracticePlans);
+        storageService.saveSavedPracticePlans(joined.savedPracticePlans);
+      }
+      if (Array.isArray(joined.favoriteDrills)) {
+        setFavoriteDrills(joined.favoriteDrills);
+        storageService.saveFavoriteDrills(joined.favoriteDrills);
+      }
 
       return { success: true, team: joined };
     }
@@ -1321,23 +1479,99 @@ export default function App() {
     }
   };
 
-  const handleManualSync = async () => {
+  const handleManualSync = async (options = {}) => {
     if (!user?.uid) {
       setIsAuthModalOpen(true);
       return;
     }
 
     setSyncStatus('syncing');
-    const bundle = storageService.getFullTeamBundle(activeTeamId);
-    const res = await firebaseService.syncFullTeamToCloud(user.uid, bundle, user, currentDeviceId);
-    if (res.success) {
-      setSyncStatus('synced');
-      setLastSyncTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
-      confetti({ particleCount: 30, spread: 40, origin: { y: 0.2 } });
-    } else {
+    try {
+      // Check latest cloud snapshot first so an asleep/empty device never overwrites a co-coach's or laptop's practice plan
+      const cloudRes = await firebaseService.fetchTeamDataFromCloud(user.uid, activeTeamId);
+      if (cloudRes.success && cloudRes.data) {
+        const cd = cloudRes.data;
+        if (options?.pullOnly) {
+          isApplyingRemoteUpdateRef.current = true;
+          if (Array.isArray(cd.practicePlan)) {
+            const norm = normalizePracticePlanItems(cd.practicePlan);
+            setPracticePlan(norm);
+            storageService.savePracticePlan(norm);
+          }
+          if (Array.isArray(cd.savedPracticePlans)) {
+            setSavedPracticePlans(cd.savedPracticePlans);
+            storageService.saveSavedPracticePlans(cd.savedPracticePlans);
+          }
+          if (Array.isArray(cd.favoriteDrills)) {
+            setFavoriteDrills(cd.favoriteDrills);
+            storageService.saveFavoriteDrills(cd.favoriteDrills);
+          }
+          setSyncStatus('synced');
+          setLastSyncTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+          return;
+        }
+
+        // If local practicePlan is empty while cloud has drills, adopt cloud's plan before syncing
+        if (practicePlan.length === 0 && Array.isArray(cd.practicePlan) && cd.practicePlan.length > 0) {
+          const norm = normalizePracticePlanItems(cd.practicePlan);
+          setPracticePlan(norm);
+          storageService.savePracticePlan(norm);
+        }
+        if (savedPracticePlans.length === 0 && Array.isArray(cd.savedPracticePlans) && cd.savedPracticePlans.length > 0) {
+          setSavedPracticePlans(cd.savedPracticePlans);
+          storageService.saveSavedPracticePlans(cd.savedPracticePlans);
+        }
+      }
+
+      const bundle = storageService.getFullTeamBundle(activeTeamId);
+      const res = await firebaseService.syncFullTeamToCloud(user.uid, bundle, user, currentDeviceId);
+      if (res.success) {
+        setSyncStatus('synced');
+        setLastSyncTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+        confetti({ particleCount: 30, spread: 40, origin: { y: 0.2 } });
+      } else {
+        setSyncStatus('error');
+      }
+    } catch {
       setSyncStatus('error');
     }
   };
+
+  // Automatically pull latest cloud practice plan when iPad / phone wakes up from sleep
+  useEffect(() => {
+    if (!user?.uid || !activeTeamId) return undefined;
+    const handleVisibilityWake = () => {
+      if (document.visibilityState === 'visible') {
+        firebaseService.fetchTeamDataFromCloud(user.uid, activeTeamId).then((res) => {
+          if (!res.success || !res.data) return;
+          const cd = res.data;
+          if (cd.updatedByDeviceId && cd.updatedByDeviceId === currentDeviceId) return;
+          if (
+            Array.isArray(cd.practicePlan) ||
+            Array.isArray(cd.savedPracticePlans) ||
+            Array.isArray(cd.favoriteDrills)
+          ) {
+            isApplyingRemoteUpdateRef.current = true;
+          }
+          if (Array.isArray(cd.practicePlan)) {
+            const norm = normalizePracticePlanItems(cd.practicePlan);
+            setPracticePlan(norm);
+            storageService.savePracticePlan(norm);
+          }
+          if (Array.isArray(cd.savedPracticePlans)) {
+            setSavedPracticePlans(cd.savedPracticePlans);
+            storageService.saveSavedPracticePlans(cd.savedPracticePlans);
+          }
+          if (Array.isArray(cd.favoriteDrills)) {
+            setFavoriteDrills(cd.favoriteDrills);
+            storageService.saveFavoriteDrills(cd.favoriteDrills);
+          }
+        }).catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityWake);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityWake);
+  }, [user?.uid, activeTeamId, currentDeviceId]);
 
   const handleLogout = async () => {
     await firebaseService.logout();
@@ -2129,6 +2363,75 @@ export default function App() {
       savedLineups: updated
     });
   };
+
+  // -------------------------------------------------------------
+  // Cross-Device Practice Plan, Saved Plans & Favorite Drills Sync
+  // -------------------------------------------------------------
+  const pushPracticeUpdatesToCloud = useCallback((updates) => {
+    if (syncChannelRef.current) {
+      try {
+        syncChannelRef.current.postMessage({
+          type: 'practice_plan_updated',
+          ...updates,
+          deviceId: currentDeviceId
+        });
+      } catch {
+        // Ignore BroadcastChannel errors
+      }
+    }
+
+    if (user?.uid && activeTeamId) {
+      setSyncStatus('syncing');
+      firebaseService
+        .saveTeamPracticeData(activeTeamId, user, updates, currentDeviceId)
+        .then((res) => {
+          if (res.success) {
+            setSyncStatus('synced');
+            setLastSyncTime(
+              new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            );
+          } else {
+            setSyncStatus('error');
+          }
+        })
+        .catch(() => {
+          setSyncStatus('error');
+        });
+    }
+  }, [user, activeTeamId, currentDeviceId]);
+
+  const handleUpdatePracticePlan = useCallback((updaterOrArray) => {
+    setPracticePlan((prev) => {
+      const rawNext =
+        typeof updaterOrArray === 'function' ? updaterOrArray(prev) : updaterOrArray;
+      const normalized = normalizePracticePlanItems(rawNext);
+      storageService.savePracticePlan(normalized);
+      pushPracticeUpdatesToCloud({ practicePlan: normalized });
+      return normalized;
+    });
+  }, [pushPracticeUpdatesToCloud]);
+
+  const handleUpdateSavedPracticePlans = useCallback((updaterOrArray) => {
+    setSavedPracticePlans((prev) => {
+      const rawNext =
+        typeof updaterOrArray === 'function' ? updaterOrArray(prev) : updaterOrArray;
+      const clean = Array.isArray(rawNext) ? rawNext : [];
+      storageService.saveSavedPracticePlans(clean);
+      pushPracticeUpdatesToCloud({ savedPracticePlans: clean });
+      return clean;
+    });
+  }, [pushPracticeUpdatesToCloud]);
+
+  const handleUpdateFavoriteDrills = useCallback((updaterOrArray) => {
+    setFavoriteDrills((prev) => {
+      const rawNext =
+        typeof updaterOrArray === 'function' ? updaterOrArray(prev) : updaterOrArray;
+      const clean = Array.isArray(rawNext) ? rawNext : [];
+      storageService.saveFavoriteDrills(clean);
+      pushPracticeUpdatesToCloud({ favoriteDrills: clean });
+      return clean;
+    });
+  }, [pushPracticeUpdatesToCloud]);
 
   const handleApplyLineupFromStudio = (newLineup, newLiberoId = null) => {
     setLineup(newLineup);
@@ -2966,6 +3269,20 @@ export default function App() {
         <DrillHubPage
           onBack={() => setActiveTab('roster')}
           onNavigateToWhiteboard={() => setActiveTab('whiteboard')}
+          practicePlan={practicePlan}
+          onUpdatePracticePlan={handleUpdatePracticePlan}
+          savedPracticePlans={savedPracticePlans}
+          onUpdateSavedPracticePlans={handleUpdateSavedPracticePlans}
+          favoriteIds={favoriteDrills}
+          onUpdateFavorites={handleUpdateFavoriteDrills}
+          user={user}
+          syncStatus={syncStatus}
+          lastSyncTime={lastSyncTime}
+          onManualSync={handleManualSync}
+          onOpenAuth={() => {
+            setAuthModalTab('login');
+            setIsAuthModalOpen(true);
+          }}
         />
       )}
 
@@ -3144,6 +3461,12 @@ export default function App() {
       <DrillCenterModal
         isOpen={isDrillsModalOpen}
         onClose={() => setIsDrillsModalOpen(false)}
+        practicePlan={practicePlan}
+        onUpdatePracticePlan={handleUpdatePracticePlan}
+        favoriteIds={favoriteDrills}
+        onUpdateFavorites={handleUpdateFavoriteDrills}
+        user={user}
+        syncStatus={syncStatus}
       />
 
       {/* 📋 6-2 Make a Lineup & Rotation Studio */}

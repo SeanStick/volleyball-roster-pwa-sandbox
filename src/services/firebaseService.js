@@ -691,6 +691,155 @@ export const firebaseService = {
     }
   },
 
+  /**
+   * Send/Share a Practice Plan directly to another team (either one of the coach's other squads by teamId,
+   * or any external coach's squad via their VB-XXXX Team Share Code) without joining their roster.
+   */
+  async sendPracticePlanToTeam(
+    senderUser,
+    targetIdentifier,
+    planPayload,
+    options = { byShareCode: false, setAsActive: false }
+  ) {
+    if (!targetIdentifier || !planPayload || !Array.isArray(planPayload.items) || planPayload.items.length === 0) {
+      return { success: false, error: 'Please select a valid target team and practice plan.' };
+    }
+
+    const db = this.getDbInstance();
+    const now = new Date().toISOString();
+    const senderCoach =
+      planPayload.senderCoach ||
+      senderUser?.displayName ||
+      senderUser?.email?.split('@')[0] ||
+      'Coach';
+    const senderTeam = planPayload.senderTeam || 'Co-Coach';
+
+    const sharedPreset = {
+      id: `shared-plan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: planPayload.name || 'Shared Practice Plan',
+      items: planPayload.items,
+      totalMinutes: planPayload.totalMinutes || 0,
+      sharedFromTeam: senderTeam,
+      sharedByCoach: senderCoach,
+      createdAt: now
+    };
+
+    if (!db || !this.isConfigured()) {
+      if (!senderUser?.uid || options.byShareCode) {
+        return {
+          success: false,
+          error: 'Please sign in with Cloud Sync enabled to send directly to another team code, or use Share Link!'
+        };
+      }
+      const existing = this._mockFetchTeamData(senderUser.uid, targetIdentifier);
+      const prevSaved = Array.isArray(existing.data?.savedPracticePlans)
+        ? existing.data.savedPracticePlans
+        : [];
+      const nextSaved = [sharedPreset, ...prevSaved];
+      this._mockSyncTeam(senderUser.uid, targetIdentifier, {
+        ...(existing.data || {}),
+        savedPracticePlans: nextSaved,
+        ...(options.setAsActive ? { practicePlan: planPayload.items } : {})
+      });
+      return {
+        success: true,
+        targetTeamName: existing.data?.teamSettings?.teamName || 'Target Squad',
+        sharedPreset
+      };
+    }
+
+    if (!senderUser?.uid) {
+      return {
+        success: false,
+        error: 'Please sign in first to push directly to another team in the cloud (or use Copy Share Link).'
+      };
+    }
+
+    try {
+      let targetDocRef = null;
+      let targetData = null;
+
+      if (options.byShareCode) {
+        let cleanCode = String(targetIdentifier).trim().toUpperCase();
+        if (!cleanCode.startsWith('VB-') && cleanCode.length === 4) {
+          cleanCode = `VB-${cleanCode}`;
+        }
+
+        const teamsCollRef = collection(db, 'teams');
+        const q = query(teamsCollRef, where('shareCode', '==', cleanCode));
+        const querySnap = await getDocs(q);
+
+        if (!querySnap.empty) {
+          targetDocRef = doc(db, 'teams', querySnap.docs[0].id);
+          targetData = querySnap.docs[0].data();
+        } else {
+          const allSnap = await getDocs(teamsCollRef);
+          allSnap.forEach((dSnap) => {
+            const d = dSnap.data();
+            if (
+              (d.shareCode && d.shareCode.toUpperCase() === cleanCode) ||
+              (d.shareCode && d.shareCode.replace('VB-', '') === cleanCode.replace('VB-', ''))
+            ) {
+              targetDocRef = doc(db, 'teams', dSnap.id);
+              targetData = d;
+            }
+          });
+        }
+
+        if (!targetDocRef || !targetData) {
+          return {
+            success: false,
+            error: `No team found with Share Code "${cleanCode}". Double-check the VB-XXXX code or send a Share Link instead!`
+          };
+        }
+      } else {
+        targetDocRef = doc(db, 'teams', targetIdentifier);
+        const snap = await getDoc(targetDocRef);
+        if (snap.exists()) {
+          targetData = snap.data();
+        } else {
+          targetData = {};
+        }
+      }
+
+      const existingSavedPlans = Array.isArray(targetData?.savedPracticePlans)
+        ? targetData.savedPracticePlans
+        : [];
+      const updatedSavedPlans = [sharedPreset, ...existingSavedPlans];
+
+      const updateDocPayload = {
+        savedPracticePlans: updatedSavedPlans,
+        updatedAt: now,
+        lastSharedPlanEvent: {
+          id: sharedPreset.id,
+          planName: sharedPreset.name,
+          senderTeam,
+          senderCoach,
+          drillCount: sharedPreset.items.length,
+          totalMinutes: sharedPreset.totalMinutes,
+          setAsActive: Boolean(options.setAsActive),
+          timestamp: now
+        }
+      };
+
+      if (options.setAsActive) {
+        updateDocPayload.practicePlan = planPayload.items;
+      }
+
+      await setDoc(targetDocRef, updateDocPayload, { merge: true });
+
+      return {
+        success: true,
+        targetTeamName:
+          targetData?.teamSettings?.teamName || targetData?.teamName || 'Target Team',
+        sharedPreset
+      };
+    } catch (e) {
+      console.error('sendPracticePlanToTeam error:', e);
+      return { success: false, error: e.message || 'Could not send practice plan.' };
+    }
+  },
+
   async fetchUserTeamsFromCloud(userId) {
     if (!userId) return { success: false, error: 'User ID is required', teams: [] };
 

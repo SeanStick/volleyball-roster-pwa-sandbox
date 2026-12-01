@@ -35,6 +35,7 @@ import InstallPrompt from './components/InstallPrompt';
 import AuthModal from './components/AuthModal';
 import TeamManagerModal from './components/TeamManagerModal';
 import ShareTeamModal from './components/ShareTeamModal';
+import SharePracticePlanModal from './components/SharePracticePlanModal';
 import MatchSetupModal from './components/MatchSetupModal';
 import MatchWizardModal from './components/MatchWizardModal';
 import TournamentDayHubModal from './components/TournamentDayHubModal';
@@ -54,7 +55,7 @@ import NotificationSettingsModal from './components/NotificationSettingsModal';
 import AutoSubConfirmModal from './components/AutoSubConfirmModal';
 import GeminiCoachModal from './components/GeminiCoachModal';
 import { storageService, DEFAULT_TEAM_ID } from './services/storageService';
-import { normalizePracticePlanItems } from './services/drillsData';
+import { normalizePracticePlanItems, decodePracticePlanShareToken } from './services/drillsData';
 import { notificationService } from './services/notificationService';
 import { soundEffectsService } from './services/soundEffectsService';
 import { firebaseService } from './services/firebaseService';
@@ -107,6 +108,7 @@ export default function App() {
   const [practicePlan, setPracticePlan] = useState(() => storageService.getPracticePlan());
   const [savedPracticePlans, setSavedPracticePlans] = useState(() => storageService.getSavedPracticePlans());
   const [favoriteDrills, setFavoriteDrills] = useState(() => storageService.getFavoriteDrills());
+  const [incomingSharedPlan, setIncomingSharedPlan] = useState(null);
   const [isFirebaseSettingsModalOpen, setIsFirebaseSettingsModalOpen] = useState(false);
   const [isPlayerModalOpen, setIsPlayerModalOpen] = useState(false);
   const [playerToEdit, setPlayerToEdit] = useState(null);
@@ -202,6 +204,7 @@ export default function App() {
   const lastSeenTimeoutEventIdRef = useRef(null);
   const lastSeenRosterEventIdRef = useRef(null);
   const lastSeenPracticeEventIdRef = useRef(null);
+  const lastSeenSharedPlanEventIdRef = useRef(null);
   const syncChannelRef = useRef(null);
   const lastScoreStateRef = useRef({
     ourScore: matchStats?.ourScore ?? 0,
@@ -267,10 +270,25 @@ export default function App() {
   }, [user, activeTeamId, teams, teamSettings, roster, lineup, startingLineup, rotation, phase, liberoExchanges, liberoServingRotation, subHistory, maxSubs, enforcePositionLock, matchStats, matchHistory, daySchedule, savedLineupPresets, practicePlan, savedPracticePlans, favoriteDrills, currentDeviceId]);
 
   // -------------------------------------------------------------
-  // Check URL Join Invite Parameter on Startup (?join=VB-CODE)
+  // Check URL Join Invite (?join=VB-CODE) & Shared Practice Plan (?plan=...) on Startup
   // -------------------------------------------------------------
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const sharedPlanToken = params.get('plan');
+    if (sharedPlanToken) {
+      const decoded = decodePracticePlanShareToken(sharedPlanToken);
+      if (decoded) {
+        setIncomingSharedPlan(decoded);
+        params.delete('plan');
+        const cleanSearch = params.toString();
+        window.history.replaceState(
+          {},
+          document.title,
+          `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}`
+        );
+      }
+    }
+
     const joinCode = params.get('join');
     if (joinCode) {
       if (user?.uid) {
@@ -806,6 +824,21 @@ export default function App() {
               setSyncToast({
                 title: `🏐 Practice Plan Synced`,
                 message: `${ppEvt.callerName || 'Coach'} updated today's plan (${ppEvt.drillCount} drill${ppEvt.drillCount === 1 ? '' : 's'})`,
+                type: 'new_match'
+              });
+            }
+          }
+        }
+
+        if (cloudTeam.lastSharedPlanEvent) {
+          const spEvt = cloudTeam.lastSharedPlanEvent;
+          if (spEvt.id && spEvt.id !== lastSeenSharedPlanEventIdRef.current) {
+            lastSeenSharedPlanEventIdRef.current = spEvt.id;
+            const isRecent = (Date.now() - new Date(spEvt.timestamp || 0).getTime()) < 180000;
+            if (isRecent) {
+              setSyncToast({
+                title: `🎁 Practice Plan Shared With Your Team!`,
+                message: `${spEvt.senderTeam || spEvt.senderCoach || 'Coach'} sent "${spEvt.planName || 'Practice Plan'}" (${spEvt.drillCount || 0} drills)`,
                 type: 'new_match'
               });
             }
@@ -2433,6 +2466,73 @@ export default function App() {
     });
   }, [pushPracticeUpdatesToCloud]);
 
+  const handleImportSharedPracticePlan = useCallback(
+    async (decodedPlan, { targetTeamId, loadAsActive = true } = {}) => {
+      if (!decodedPlan || !Array.isArray(decodedPlan.items) || decodedPlan.items.length === 0) {
+        return;
+      }
+
+      const normalized = normalizePracticePlanItems(decodedPlan.items);
+      const savedEntry = {
+        id: `shared-plan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: decodedPlan.name || 'Shared Practice Plan',
+        items: normalized,
+        totalMinutes: decodedPlan.totalMinutes || 0,
+        sharedFromTeam: decodedPlan.senderTeam || '',
+        sharedByCoach: decodedPlan.senderCoach || '',
+        createdAt: new Date().toISOString()
+      };
+
+      // If saving into a DIFFERENT team owned by this user
+      if (targetTeamId && targetTeamId !== activeTeamId && user?.uid) {
+        await firebaseService.sendPracticePlanToTeam(
+          user,
+          targetTeamId,
+          {
+            name: savedEntry.name,
+            items: normalized,
+            totalMinutes: savedEntry.totalMinutes,
+            senderTeam: decodedPlan.senderTeam || '',
+            senderCoach: decodedPlan.senderCoach || ''
+          },
+          { byShareCode: false, setAsActive: loadAsActive }
+        );
+        const targetObj = teams.find((t) => t.id === targetTeamId);
+        setSyncToast({
+          title: '📥 Practice Plan Saved to Squad',
+          message: `Added "${savedEntry.name}" to ${targetObj?.teamName || 'Selected Squad'}.`,
+          type: 'new_match'
+        });
+        if (loadAsActive) {
+          await handleSelectTeam(targetTeamId);
+          setActiveTab('drills');
+        }
+        return;
+      }
+
+      // Save into current active team
+      handleUpdateSavedPracticePlans((prev) => [savedEntry, ...prev]);
+      if (loadAsActive) {
+        handleUpdatePracticePlan(normalized);
+        setActiveTab('drills');
+      }
+
+      setSyncToast({
+        title: '🏐 Practice Plan Imported!',
+        message: `"${savedEntry.name}" (${normalized.length} drills) saved to ${teamSettings?.teamName || 'your squad'}.`,
+        type: 'new_match'
+      });
+    },
+    [
+      activeTeamId,
+      user,
+      teams,
+      teamSettings?.teamName,
+      handleUpdateSavedPracticePlans,
+      handleUpdatePracticePlan
+    ]
+  );
+
   const handleApplyLineupFromStudio = (newLineup, newLiberoId = null) => {
     setLineup(newLineup);
     setStartingLineup(newLineup);
@@ -3275,6 +3375,9 @@ export default function App() {
           onUpdateSavedPracticePlans={handleUpdateSavedPracticePlans}
           favoriteIds={favoriteDrills}
           onUpdateFavorites={handleUpdateFavoriteDrills}
+          activeTeam={activeTeamObj}
+          teams={teams}
+          onImportPlan={handleImportSharedPracticePlan}
           user={user}
           syncStatus={syncStatus}
           lastSyncTime={lastSyncTime}
@@ -3467,6 +3570,17 @@ export default function App() {
         onUpdateFavorites={handleUpdateFavoriteDrills}
         user={user}
         syncStatus={syncStatus}
+      />
+
+      {/* 🎁 Incoming Shared Practice Plan Preview (?plan=...) */}
+      <SharePracticePlanModal
+        isOpen={Boolean(incomingSharedPlan)}
+        onClose={() => setIncomingSharedPlan(null)}
+        incomingSharedPlan={incomingSharedPlan}
+        activeTeam={activeTeamObj}
+        teams={teams}
+        user={user}
+        onImportPlan={handleImportSharedPracticePlan}
       />
 
       {/* 📋 6-2 Make a Lineup & Rotation Studio */}

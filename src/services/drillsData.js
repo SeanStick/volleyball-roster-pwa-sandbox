@@ -176,3 +176,124 @@ export const drillStorage = {
     }
   }
 };
+
+/**
+ * Encode a practice plan into a compact URL-safe token for ?plan=... sharing via AirDrop, iMessage, or link.
+ */
+export function encodePracticePlanShareToken({
+  name = 'Shared Practice Plan',
+  senderTeam = '',
+  senderCoach = '',
+  items = []
+}) {
+  try {
+    const normalized = normalizePracticePlanItems(items);
+    const compactPayload = {
+      v: 1,
+      n: String(name || 'Shared Practice Plan').slice(0, 80),
+      t: String(senderTeam || '').slice(0, 60),
+      c: String(senderCoach || '').slice(0, 50),
+      d: normalized.map((it) =>
+        it.customMinutes ? [it.id, Number(it.customMinutes)] : [it.id]
+      )
+    };
+    const json = JSON.stringify(compactPayload);
+    const base64 = btoa(unescape(encodeURIComponent(json)))
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
+    return base64;
+  } catch (e) {
+    console.error('Failed to encode practice plan token:', e);
+    return '';
+  }
+}
+
+/**
+ * Decode a ?plan=... URL or raw share token back into a validated practice plan object.
+ */
+export function decodePracticePlanShareToken(input) {
+  if (!input || typeof input !== 'string') return null;
+  try {
+    let rawToken = input.trim();
+    if (rawToken.includes('plan=')) {
+      try {
+        const urlObj = new URL(rawToken);
+        rawToken = urlObj.searchParams.get('plan') || rawToken;
+      } catch {
+        const match = rawToken.match(/[?&]plan=([^&#\s]+)/);
+        if (match && match[1]) rawToken = decodeURIComponent(match[1]);
+      }
+    }
+
+    let b64 = rawToken.replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4 !== 0) {
+      b64 += '=';
+    }
+
+    const json = decodeURIComponent(escape(atob(b64)));
+    const parsed = JSON.parse(json);
+    if (!parsed || !Array.isArray(parsed.d)) return null;
+
+    const validDrillMap = new Map(VOLLEYBALL_DRILLS.map((d) => [d.id, d]));
+    const items = parsed.d
+      .map((entry) => {
+        if (!Array.isArray(entry) || !entry[0]) return null;
+        const id = String(entry[0]);
+        if (!validDrillMap.has(id)) return null;
+        const customMinutes = entry[1] ? Number(entry[1]) : null;
+        return { id, customMinutes };
+      })
+      .filter(Boolean);
+
+    if (items.length === 0) return null;
+
+    const resolvedDrills = items.map((it) => {
+      const drill = validDrillMap.get(it.id);
+      const minutes = it.customMinutes || drill?.durationMinutes || 12;
+      return { drill, minutes, customMinutes: it.customMinutes };
+    });
+
+    const totalMinutes = resolvedDrills.reduce((sum, r) => sum + r.minutes, 0);
+
+    return {
+      name: parsed.n || 'Shared Practice Plan',
+      senderTeam: parsed.t || '',
+      senderCoach: parsed.c || '',
+      items,
+      resolvedDrills,
+      totalMinutes
+    };
+  } catch (e) {
+    console.warn('Invalid practice plan share token:', e);
+    return null;
+  }
+}
+
+/**
+ * Format a clean plain-text practice agenda for iMessage / Email / Group Chats.
+ */
+export function formatPracticePlanTextSummary({
+  name = 'Practice Plan',
+  senderTeam = '',
+  items = [],
+  shareUrl = ''
+}) {
+  const validDrillMap = new Map(VOLLEYBALL_DRILLS.map((d) => [d.id, d]));
+  const normalized = normalizePracticePlanItems(items);
+  let totalMinutes = 0;
+  const lines = normalized
+    .map((it, idx) => {
+      const d = validDrillMap.get(it.id);
+      if (!d) return null;
+      const mins = it.customMinutes || d.durationMinutes || 12;
+      totalMinutes += mins;
+      return `${idx + 1}. ${d.title} (${mins}m • ${d.categoryLabel})`;
+    })
+    .filter(Boolean);
+
+  const header = `🏐 ${name}${senderTeam ? ` — Shared by ${senderTeam}` : ''} (${totalMinutes} mins)`;
+  const body = lines.join('\n');
+  const footer = shareUrl ? `\n\nOpen interactive 2D animations & import to your team:\n${shareUrl}` : '';
+  return `${header}\n${body}${footer}`;
+}

@@ -43,7 +43,9 @@ import {
   Cloud,
   RefreshCw,
   Save,
-  FolderOpen
+  FolderOpen,
+  Share2,
+  Download
 } from 'lucide-react';
 import {
   DRILL_CATEGORIES,
@@ -54,6 +56,7 @@ import {
 } from '../services/drillsData';
 import { soundEffectsService } from '../services/soundEffectsService';
 import DrillAnimationPlayer from './DrillAnimationPlayer';
+import SharePracticePlanModal from './SharePracticePlanModal';
 import '../styles/drills.css';
 import '../styles/whiteboard.css';
 
@@ -66,6 +69,9 @@ export default function DrillHubPage({
   onUpdateSavedPracticePlans,
   favoriteIds: externalFavoriteIds,
   onUpdateFavorites,
+  activeTeam,
+  teams = [],
+  onImportPlan,
   user,
   syncStatus = 'synced',
   lastSyncTime = '',
@@ -102,6 +108,7 @@ export default function DrillHubPage({
   const [localSavedPlans, setLocalSavedPlans] = useState(() => drillStorage.getSavedPracticePlans());
   const [newPresetName, setNewPresetName] = useState('');
   const [isPlanDrawerOpen, setIsPlanDrawerOpen] = useState(false);
+  const [shareModalState, setShareModalState] = useState(null); // { items, name } | null
   const [activePlanStepIdx, setActivePlanStepIdx] = useState(null); // Live Practice Session Runner index
 
   const favoriteIds = Array.isArray(externalFavoriteIds) ? externalFavoriteIds : localFavoriteIds;
@@ -1956,6 +1963,43 @@ export default function DrillHubPage({
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+              {planEntries.length > 0 ? (
+                <button
+                  type="button"
+                  className="drill-stepper-btn"
+                  onClick={() =>
+                    setShareModalState({
+                      items: practicePlan,
+                      name: `${activeTeam?.teamName || 'Squad'} Practice Plan`
+                    })
+                  }
+                  style={{
+                    background: 'linear-gradient(135deg, rgba(59, 130, 246, 0.3), rgba(37, 99, 235, 0.4))',
+                    borderColor: '#60a5fa',
+                    color: '#ffffff'
+                  }}
+                  title="Share this practice plan to your other teams, another coach's VB-CODE, or AirDrop/Link"
+                >
+                  <Share2 size={14} />
+                  <span>Share to Team</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="drill-stepper-btn"
+                  onClick={() => setShareModalState({ items: [], name: '' })}
+                  style={{
+                    background: 'rgba(245, 158, 11, 0.2)',
+                    borderColor: '#f59e0b',
+                    color: '#fde68a'
+                  }}
+                  title="Import a shared practice plan link from another coach"
+                >
+                  <Download size={14} />
+                  <span>Import Shared Plan</span>
+                </button>
+              )}
+
               {user?.uid && onManualSync && (
                 <button
                   type="button"
@@ -2115,6 +2159,31 @@ export default function DrillHubPage({
                           }}
                         >
                           {sp.name} ({sp.items?.length || 0})
+                          {sp.sharedFromTeam ? ` • from ${sp.sharedFromTeam}` : ''}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setShareModalState({
+                              items: sp.items || [],
+                              name: sp.name || 'Saved Practice Plan'
+                            })
+                          }
+                          style={{
+                            background: 'rgba(59, 130, 246, 0.28)',
+                            border: 'none',
+                            borderRadius: '50%',
+                            width: '22px',
+                            height: '22px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            color: '#93c5fd',
+                            cursor: 'pointer'
+                          }}
+                          title="Share this saved plan to another team"
+                        >
+                          <Share2 size={11} />
                         </button>
                         <button
                           type="button"
@@ -2293,6 +2362,25 @@ export default function DrillHubPage({
           )}
         </div>
       )}
+
+      {/* Share & Import Practice Plan Modal */}
+      <SharePracticePlanModal
+        isOpen={Boolean(shareModalState)}
+        onClose={() => setShareModalState(null)}
+        planItems={shareModalState?.items || []}
+        initialPlanName={shareModalState?.name || ''}
+        activeTeam={activeTeam}
+        teams={teams}
+        user={user}
+        onOpenAuth={onOpenAuth}
+        onImportPlan={(decoded, opts) => {
+          if (onImportPlan) {
+            onImportPlan(decoded, opts);
+          } else if (decoded?.items) {
+            setPracticePlan(decoded.items);
+          }
+        }}
+      />
     </div>
   );
 }

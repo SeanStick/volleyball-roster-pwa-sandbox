@@ -35,7 +35,7 @@ export default function TeamManagerModal({
   const [newPrimaryColor, setNewPrimaryColor] = useState('#ff6b35');
   const [newSecondaryColor, setNewSecondaryColor] = useState('#1e3a8a');
   const [newLiberoColor, setNewLiberoColor] = useState('#8b5cf6');
-  const [cloneCurrentRoster, setCloneCurrentRoster] = useState(true);
+  const [cloneCurrentRoster, setCloneCurrentRoster] = useState(false);
 
   // Join state
   const [joinCodeInput, setJoinCodeInput] = useState('');
@@ -579,7 +579,7 @@ export default function TeamManagerModal({
                 style={{ width: '16px', height: '16px', accentColor: 'var(--accent-orange)', cursor: 'pointer' }}
               />
               <label htmlFor="cloneRosterCheck" style={{ fontSize: '0.82rem', color: '#ffffff', cursor: 'pointer' }}>
-                Copy current roster players to this new team
+                Copy players from current squad (creates independent copies; leave unchecked for an empty roster)
               </label>
             </div>
 

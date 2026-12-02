@@ -381,39 +381,63 @@ export const firebaseService = {
       };
 
       // Smart Collaborative Roster Merge: prevents overwriting when two coaches edit players concurrently
-      let finalRoster = teamData.roster || [];
+      // while strictly rejecting cross-squad bleed and deduplicating player IDs.
       const remoteDeletedIds = new Set(existingData.deletedPlayerIds || []);
       if (teamData.deletedPlayerId) remoteDeletedIds.add(teamData.deletedPlayerId);
       if (Array.isArray(teamData.deletedPlayerIds)) {
-        teamData.deletedPlayerIds.forEach(id => remoteDeletedIds.add(id));
+        teamData.deletedPlayerIds.forEach((id) => remoteDeletedIds.add(id));
       }
 
-      if (Array.isArray(existingData.roster) && Array.isArray(teamData.roster)) {
-        const incomingMap = new Map(teamData.roster.map(p => [p.id, p]));
-        const mergedList = [];
+      const sanitizeList = (list) => {
+        if (!Array.isArray(list)) return [];
+        const map = new Map();
+        list.forEach((p) => {
+          if (!p || typeof p !== 'object' || !p.id) return;
+          if (remoteDeletedIds.has(p.id)) return;
+          // Reject any player explicitly stamped with a DIFFERENT squad's teamId!
+          if (p.teamId && p.teamId !== teamId) return;
+          const stamped = p.teamId === teamId ? p : { ...p, teamId };
+          const prev = map.get(stamped.id);
+          if (!prev) {
+            map.set(stamped.id, stamped);
+          } else {
+            const prevT = prev.updatedAt ? new Date(prev.updatedAt).getTime() : 0;
+            const nextT = stamped.updatedAt ? new Date(stamped.updatedAt).getTime() : 0;
+            if (nextT >= prevT) map.set(stamped.id, stamped);
+          }
+        });
+        return Array.from(map.values());
+      };
 
-        // 1. First add incoming players (resolving by updatedAt timestamp if both modified the same player)
-        teamData.roster.forEach(player => {
-          if (!remoteDeletedIds.has(player.id)) {
-            const remoteP = existingData.roster.find(rp => rp.id === player.id);
-            if (remoteP && remoteP.updatedAt && player.updatedAt) {
-              if (new Date(remoteP.updatedAt).getTime() > new Date(player.updatedAt).getTime()) {
-                mergedList.push(remoteP);
-                return;
-              }
+      const cleanIncoming = sanitizeList(teamData.roster || []);
+      const cleanRemote = sanitizeList(existingData.roster || []);
+      let finalRoster = cleanIncoming;
+
+      if (!teamData.authoritativeRoster && cleanRemote.length > 0 && Array.isArray(teamData.roster)) {
+        const incomingMap = new Map(cleanIncoming.map((p) => [p.id, p]));
+        const remoteMap = new Map(cleanRemote.map((p) => [p.id, p]));
+        const mergedMap = new Map();
+
+        // 1. Add incoming players (resolving by updatedAt timestamp if both modified the same player)
+        cleanIncoming.forEach((player) => {
+          const remoteP = remoteMap.get(player.id);
+          if (remoteP && remoteP.updatedAt && player.updatedAt) {
+            if (new Date(remoteP.updatedAt).getTime() > new Date(player.updatedAt).getTime()) {
+              mergedMap.set(remoteP.id, remoteP);
+              return;
             }
-            mergedList.push(player);
+          }
+          mergedMap.set(player.id, player);
+        });
+
+        // 2. Preserve any same-squad player added by a co-coach that this client had not yet loaded
+        cleanRemote.forEach((remoteP) => {
+          if (!incomingMap.has(remoteP.id) && !mergedMap.has(remoteP.id)) {
+            mergedMap.set(remoteP.id, remoteP);
           }
         });
 
-        // 2. Preserve any player added by another coach that this client had not yet loaded
-        existingData.roster.forEach(remoteP => {
-          if (!incomingMap.has(remoteP.id) && !remoteDeletedIds.has(remoteP.id)) {
-            mergedList.push(remoteP);
-          }
-        });
-
-        finalRoster = mergedList;
+        finalRoster = Array.from(mergedMap.values());
       }
 
       const payload = {
@@ -529,17 +553,27 @@ export const firebaseService = {
       const now = new Date().toISOString();
       const playerWithMeta = {
         ...playerData,
+        teamId,
         updatedAt: now,
         updatedBy: user?.uid || null,
         updatedByName: user?.displayName || user?.email?.split('@')[0] || 'Coach'
       };
 
-      const existingIndex = currentRoster.findIndex(p => p.id === playerData.id);
+      const dedupedBase = [];
+      const seenIds = new Set();
+      currentRoster.forEach((p) => {
+        if (!p || !p.id || seenIds.has(p.id)) return;
+        if (p.teamId && p.teamId !== teamId) return;
+        seenIds.add(p.id);
+        dedupedBase.push(p.teamId === teamId ? p : { ...p, teamId });
+      });
+
+      const existingIndex = dedupedBase.findIndex((p) => p.id === playerData.id);
       let updatedRoster;
       if (existingIndex >= 0) {
-        updatedRoster = currentRoster.map(p => p.id === playerData.id ? playerWithMeta : p);
+        updatedRoster = dedupedBase.map((p) => (p.id === playerData.id ? playerWithMeta : p));
       } else {
-        updatedRoster = [playerWithMeta, ...currentRoster];
+        updatedRoster = [playerWithMeta, ...dedupedBase];
       }
 
       // If player set as first server, ensure others are unset

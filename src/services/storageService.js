@@ -1,4 +1,4 @@
-import { drillStorage, normalizePracticePlanItems } from './drillsData';
+import { drillStorage, normalizePracticePlanItems } from './drillsData.js';
 
 const ROSTER_STORAGE_KEY = 'gostandoverthere_volleyball_roster_v1';
 const TEAM_SETTINGS_KEY = 'gostandoverthere_team_settings_v1';
@@ -8,6 +8,7 @@ const MATCH_HISTORY_KEY = 'gostandoverthere_match_history_v1';
 const ACTIVE_TAB_KEY = 'gostandoverthere_active_tab_v1';
 const TEAMS_LIST_KEY = 'gostandoverthere_teams_list_v1';
 const ACTIVE_TEAM_ID_KEY = 'gostandoverthere_active_team_id_v1';
+const TEAM_BUNDLES_CACHE_KEY = 'gostandoverthere_team_bundles_cache_v1';
 const CACHED_USER_KEY = 'gostandoverthere_cached_user_v1';
 const DAY_SCHEDULE_KEY = 'gostandoverthere_day_schedule_v1';
 const SAVED_LINEUPS_KEY = 'gostandoverthere_saved_lineups_v1';
@@ -240,6 +241,71 @@ export const INITIAL_TEAM_SETTINGS = {
   defaultTargetPoints: 25,
   defaultMaxSubs: 12
 };
+
+/**
+ * Sanitize & deduplicate a squad's roster:
+ * - Drops null/invalid entries and any player tagged with a foreign teamId
+ * - Deduplicates by player.id (keeping the entry with the newest updatedAt)
+ * - Optionally stamps teamId onto every player so players never bleed across squads
+ */
+export function sanitizeRosterForTeam(
+  rosterList,
+  targetTeamId = null,
+  { stampTeamId = false } = {}
+) {
+  if (!Array.isArray(rosterList)) return [];
+  const byId = new Map();
+
+  for (const rawPlayer of rosterList) {
+    if (!rawPlayer || typeof rawPlayer !== 'object' || !rawPlayer.id) continue;
+    if (targetTeamId && rawPlayer.teamId && rawPlayer.teamId !== targetTeamId) {
+      continue;
+    }
+
+    const cleanPlayer =
+      stampTeamId && targetTeamId && rawPlayer.teamId !== targetTeamId
+        ? { ...rawPlayer, teamId: targetTeamId }
+        : rawPlayer;
+
+    const existing = byId.get(cleanPlayer.id);
+    if (!existing) {
+      byId.set(cleanPlayer.id, cleanPlayer);
+    } else {
+      const existingTime = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+      const incomingTime = cleanPlayer.updatedAt ? new Date(cleanPlayer.updatedAt).getTime() : 0;
+      if (incomingTime >= existingTime) {
+        byId.set(cleanPlayer.id, cleanPlayer);
+      }
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+/**
+ * Clone a roster for a brand-new or duplicated squad with fresh unique player IDs
+ * so two squads NEVER share underlying player IDs.
+ */
+export function cloneRosterWithFreshIds(sourceRoster, newTeamId) {
+  const idMap = {};
+  if (!Array.isArray(sourceRoster)) return { clonedRoster: [], idMap };
+
+  const now = new Date().toISOString();
+  const clonedRoster = sourceRoster
+    .filter((p) => p && typeof p === 'object')
+    .map((p, idx) => {
+      const freshId = `p-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+      if (p.id) idMap[p.id] = freshId;
+      return {
+        ...p,
+        id: freshId,
+        teamId: newTeamId,
+        updatedAt: now
+      };
+    });
+
+  return { clonedRoster, idMap };
+}
 
 export const storageService = {
   getRoster() {
@@ -991,12 +1057,65 @@ export const storageService = {
     drillStorage.saveFavorites(ids);
   },
 
+  getTeamBundleCache(teamId) {
+    if (!teamId) return null;
+    try {
+      const raw = localStorage.getItem(TEAM_BUNDLES_CACHE_KEY);
+      if (!raw) return null;
+      const map = JSON.parse(raw);
+      return map && typeof map === 'object' ? map[teamId] || null : null;
+    } catch {
+      return null;
+    }
+  },
+
+  saveTeamBundleCache(teamId, bundle) {
+    if (!teamId || !bundle) return;
+    try {
+      let map = {};
+      const raw = localStorage.getItem(TEAM_BUNDLES_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') map = parsed;
+      }
+      map[teamId] = {
+        ...bundle,
+        teamId,
+        roster: sanitizeRosterForTeam(bundle.roster || [], teamId, { stampTeamId: true }),
+        updatedAt: bundle.updatedAt || new Date().toISOString()
+      };
+      localStorage.setItem(TEAM_BUNDLES_CACHE_KEY, JSON.stringify(map));
+    } catch (e) {
+      console.warn('Could not write per-team bundle cache:', e);
+    }
+  },
+
+  deleteTeamBundleCache(teamId) {
+    if (!teamId) return;
+    try {
+      const raw = localStorage.getItem(TEAM_BUNDLES_CACHE_KEY);
+      if (!raw) return;
+      const map = JSON.parse(raw);
+      if (map && typeof map === 'object' && map[teamId]) {
+        delete map[teamId];
+        localStorage.setItem(TEAM_BUNDLES_CACHE_KEY, JSON.stringify(map));
+      }
+    } catch {
+      // ignore
+    }
+  },
+
   getFullTeamBundle(teamId = null) {
     const targetId = teamId || this.getActiveTeamId();
+    // If requesting a non-active teamId, read from isolated per-team cache rather than active global keys!
+    if (teamId && teamId !== this.getActiveTeamId()) {
+      const cached = this.getTeamBundleCache(teamId);
+      if (cached) return cached;
+    }
     return {
       teamId: targetId,
       teamSettings: this.getTeamSettings(),
-      roster: this.getRoster(),
+      roster: sanitizeRosterForTeam(this.getRoster(), targetId, { stampTeamId: true }),
       matchState: this.getMatchState(),
       matchStats: this.getMatchStats(),
       matchHistory: this.getMatchHistory(),

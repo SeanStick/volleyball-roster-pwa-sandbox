@@ -54,7 +54,15 @@ import PlayingTimeModal from './components/PlayingTimeModal';
 import NotificationSettingsModal from './components/NotificationSettingsModal';
 import AutoSubConfirmModal from './components/AutoSubConfirmModal';
 import GeminiCoachModal from './components/GeminiCoachModal';
-import { storageService, DEFAULT_TEAM_ID } from './services/storageService';
+import {
+  storageService,
+  DEFAULT_TEAM_ID,
+  INITIAL_MATCH_STATS,
+  DEFAULT_DAY_SCHEDULE,
+  DEFAULT_SAVED_LINEUPS,
+  sanitizeRosterForTeam,
+  cloneRosterWithFreshIds
+} from './services/storageService';
 import { normalizePracticePlanItems, decodePracticePlanShareToken } from './services/drillsData';
 import { notificationService } from './services/notificationService';
 import { soundEffectsService } from './services/soundEffectsService';
@@ -80,9 +88,12 @@ export default function App() {
   const deviceIdRef = useRef(`dev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   const currentDeviceId = deviceIdRef.current;
 
-  // Guards against race conditions & overwrite loops
+  // Guards against race conditions, squad-switch bleed & overwrite loops
   const isHydratingCloudRef = useRef(false);
   const isApplyingRemoteUpdateRef = useRef(false);
+  const isSwitchingTeamRef = useRef(false);
+  const loadedRosterTeamIdRef = useRef(storageService.getActiveTeamId());
+  const switchSeqRef = useRef(0);
   const syncTimeoutRef = useRef(null);
 
   // Modal visibility states
@@ -212,26 +223,204 @@ export default function App() {
   });
 
   // -------------------------------------------------------------
+  // Atomic Squad State Loader: Guarantees ZERO cross-squad roster or lineup bleed
+  // -------------------------------------------------------------
+  const sanitizeLineupForRoster = useCallback((rawLineup, validRoster) => {
+    const empty = { pos1: null, pos2: null, pos3: null, pos4: null, pos5: null, pos6: null };
+    if (!Array.isArray(validRoster) || validRoster.length === 0) return empty;
+    const validIds = new Set(validRoster.map((p) => p.id));
+    if (!rawLineup || typeof rawLineup !== 'object') {
+      return getDefaultLineup(validRoster);
+    }
+    const cleaned = { ...empty };
+    const usedInLineup = new Set();
+    let validCount = 0;
+    ['pos1', 'pos2', 'pos3', 'pos4', 'pos5', 'pos6'].forEach((posKey) => {
+      const pid = rawLineup[posKey];
+      if (pid && validIds.has(pid) && !usedInLineup.has(pid)) {
+        cleaned[posKey] = pid;
+        usedInLineup.add(pid);
+        validCount += 1;
+      }
+    });
+    if (validCount === 0 && Object.values(rawLineup).some(Boolean)) {
+      return getDefaultLineup(validRoster);
+    }
+    return cleaned;
+  }, []);
+
+  const applyFullSquadStateAtomically = useCallback(
+    (targetTeamId, rawData = {}, fallbackTeamMeta = null) => {
+      if (syncTimeoutRef.current) {
+        clearTimeout(syncTimeoutRef.current);
+        syncTimeoutRef.current = null;
+      }
+
+      isApplyingRemoteUpdateRef.current = true;
+      loadedRosterTeamIdRef.current = targetTeamId;
+
+      const cleanRoster = sanitizeRosterForTeam(rawData?.roster || [], targetTeamId, {
+        stampTeamId: true
+      });
+      const validIds = new Set(cleanRoster.map((p) => p.id));
+
+      const resolvedSettings = rawData?.teamSettings
+        ? { ...rawData.teamSettings }
+        : {
+            teamName: fallbackTeamMeta?.teamName || 'Volleyball Squad',
+            season: fallbackTeamMeta?.season || '2026 - 2027',
+            primaryColor: fallbackTeamMeta?.primaryColor || '#ff6b35',
+            secondaryColor: fallbackTeamMeta?.secondaryColor || '#1e3a8a',
+            liberoColor: fallbackTeamMeta?.liberoColor || '#8b5cf6'
+          };
+
+      const ms = rawData?.matchState || {};
+      const cleanLineup = sanitizeLineupForRoster(ms.lineup, cleanRoster);
+      const cleanStarting = ms.startingLineup
+        ? sanitizeLineupForRoster(ms.startingLineup, cleanRoster)
+        : cleanLineup;
+
+      const cleanExchanges = {};
+      if (ms.liberoExchanges && typeof ms.liberoExchanges === 'object') {
+        Object.entries(ms.liberoExchanges).forEach(([libId, repId]) => {
+          if (validIds.has(libId) && validIds.has(repId)) {
+            cleanExchanges[libId] = repId;
+          }
+        });
+      }
+
+      const nextRotation = typeof ms.rotation === 'number' ? ms.rotation : 1;
+      const nextPhase = ms.phase || 'serve';
+      const nextLiberoServeRot = ms.liberoServingRotation ?? null;
+      const nextSubs = Array.isArray(ms.subHistory) ? ms.subHistory : [];
+      const nextMaxSubs = ms.maxSubs ?? 12;
+      const nextLock = Boolean(ms.enforcePositionLock);
+
+      const nextStats = rawData?.matchStats
+        ? { ...INITIAL_MATCH_STATS, ...rawData.matchStats }
+        : { ...INITIAL_MATCH_STATS };
+      const nextHistory = Array.isArray(rawData?.matchHistory) ? rawData.matchHistory : [];
+      const nextSchedule = Array.isArray(rawData?.daySchedule)
+        ? rawData.daySchedule
+        : DEFAULT_DAY_SCHEDULE;
+      const nextSavedLineups = Array.isArray(rawData?.savedLineups)
+        ? rawData.savedLineups
+        : [];
+      const nextPracticePlan = Array.isArray(rawData?.practicePlan)
+        ? normalizePracticePlanItems(rawData.practicePlan)
+        : [];
+      const nextSavedPlans = Array.isArray(rawData?.savedPracticePlans)
+        ? rawData.savedPracticePlans
+        : [];
+      const nextFavs = Array.isArray(rawData?.favoriteDrills)
+        ? rawData.favoriteDrills
+        : favoriteDrills;
+
+      const nextMatchState = {
+        lineup: cleanLineup,
+        startingLineup: cleanStarting,
+        rotation: nextRotation,
+        phase: nextPhase,
+        liberoExchanges: cleanExchanges,
+        liberoServingRotation: nextLiberoServeRot,
+        subHistory: nextSubs,
+        maxSubs: nextMaxSubs,
+        enforcePositionLock: nextLock
+      };
+
+      lastScoreStateRef.current = {
+        ourScore: nextStats.ourScore ?? 0,
+        opponentScore: nextStats.opponentScore ?? 0
+      };
+
+      // Update active storage + per-team isolated cache
+      storageService.setActiveTeamId(targetTeamId);
+      storageService.saveTeamSettings(resolvedSettings);
+      storageService.saveRoster(cleanRoster);
+      storageService.saveMatchState(nextMatchState);
+      storageService.saveMatchStats(nextStats);
+      storageService.saveMatchHistory(nextHistory);
+      storageService.saveDaySchedule(nextSchedule);
+      storageService.saveSavedLineups(nextSavedLineups);
+      storageService.savePracticePlan(nextPracticePlan);
+      storageService.saveSavedPracticePlans(nextSavedPlans);
+      storageService.saveFavoriteDrills(nextFavs);
+
+      storageService.saveTeamBundleCache(targetTeamId, {
+        teamId: targetTeamId,
+        shareCode: rawData?.shareCode || fallbackTeamMeta?.shareCode || '',
+        ownerId: rawData?.ownerId || fallbackTeamMeta?.ownerId,
+        ownerName: rawData?.ownerName || fallbackTeamMeta?.ownerName,
+        teamSettings: resolvedSettings,
+        roster: cleanRoster,
+        matchState: nextMatchState,
+        matchStats: nextStats,
+        matchHistory: nextHistory,
+        daySchedule: nextSchedule,
+        savedLineups: nextSavedLineups,
+        practicePlan: nextPracticePlan,
+        savedPracticePlans: nextSavedPlans,
+        favoriteDrills: nextFavs,
+        updatedAt: rawData?.updatedAt || new Date().toISOString()
+      });
+
+      // Apply all React state updates synchronously in one batch
+      setActiveTeamId(targetTeamId);
+      setTeamSettings(resolvedSettings);
+      setRoster(cleanRoster);
+      setLineup(cleanLineup);
+      setStartingLineup(cleanStarting);
+      setRotation(nextRotation);
+      setPhase(nextPhase);
+      setLiberoExchanges(cleanExchanges);
+      setLiberoServingRotation(nextLiberoServeRot);
+      setSubHistory(nextSubs);
+      setMaxSubs(nextMaxSubs);
+      setEnforcePositionLock(nextLock);
+      setMatchStats(nextStats);
+      setMatchHistory(nextHistory);
+      setDaySchedule(nextSchedule);
+      setSavedLineupPresets(nextSavedLineups);
+      setPracticePlan(nextPracticePlan);
+      setSavedPracticePlans(nextSavedPlans);
+      setFavoriteDrills(nextFavs);
+    },
+    [favoriteDrills, sanitizeLineupForRoster]
+  );
+
+  // -------------------------------------------------------------
   // Instant Cloud Sync Function for Game Events (Scores, Points, Rotations, Tournament Setup)
   // -------------------------------------------------------------
   const syncCloudImmediately = useCallback((bundleOverrides = {}) => {
-    // Explicit user actions (overrides) should never be dropped even if a background snapshot is processing
-    if (!user?.uid || isHydratingCloudRef.current) return;
+    const targetTeamId = bundleOverrides.teamId || activeTeamId;
+    if (
+      !user?.uid ||
+      isHydratingCloudRef.current ||
+      isSwitchingTeamRef.current ||
+      (!bundleOverrides.teamId && loadedRosterTeamIdRef.current !== activeTeamId)
+    ) {
+      return;
+    }
 
     if (syncTimeoutRef.current) {
       clearTimeout(syncTimeoutRef.current);
+      syncTimeoutRef.current = null;
     }
 
-    const activeTeamObj = teams.find(t => t.id === activeTeamId);
+    const activeTeamObj = teams.find(t => t.id === targetTeamId);
     const now = new Date().toISOString();
+    const cleanRoster = sanitizeRosterForTeam(
+      bundleOverrides.roster !== undefined ? bundleOverrides.roster : roster,
+      targetTeamId,
+      { stampTeamId: true }
+    );
 
     const fullBundle = {
-      teamId: activeTeamId,
+      teamId: targetTeamId,
       shareCode: activeTeamObj?.shareCode || '',
       ownerId: activeTeamObj?.ownerId || user.uid,
       ownerName: activeTeamObj?.ownerName || user.displayName || 'Coach',
       teamSettings,
-      roster,
       matchState: {
         lineup,
         startingLineup,
@@ -252,8 +441,11 @@ export default function App() {
       favoriteDrills,
       updatedAt: now,
       updatedByDeviceId: currentDeviceId,
-      ...bundleOverrides
+      ...bundleOverrides,
+      roster: cleanRoster
     };
+
+    storageService.saveTeamBundleCache(targetTeamId, fullBundle);
 
     setSyncStatus('syncing');
     firebaseService.syncFullTeamToCloud(user.uid, fullBundle, user, currentDeviceId).then((res) => {
@@ -346,66 +538,38 @@ export default function App() {
             setTeams(formattedTeams);
             storageService.saveTeamsList(formattedTeams);
 
+            // Cache all fetched cloud teams locally so squad switching stays 100% isolated even offline
+            res.teams.forEach((ct) => {
+              if (ct && ct.id) {
+                storageService.saveTeamBundleCache(ct.id, ct);
+              }
+            });
+
             // Find current active team or first team from cloud
             const currentActiveId = storageService.getActiveTeamId();
             const targetCloudTeam = res.teams.find(t => t.id === currentActiveId) || res.teams[0];
 
             if (targetCloudTeam) {
-              setActiveTeamId(targetCloudTeam.id);
-              storageService.setActiveTeamId(targetCloudTeam.id);
-
-              if (targetCloudTeam.teamSettings) setTeamSettings(targetCloudTeam.teamSettings);
-              if (Array.isArray(targetCloudTeam.roster)) setRoster(targetCloudTeam.roster);
-
-              if (targetCloudTeam.matchState?.lineup) {
-                setLineup(targetCloudTeam.matchState.lineup);
-                setStartingLineup(targetCloudTeam.matchState.startingLineup || targetCloudTeam.matchState.lineup);
-                setRotation(targetCloudTeam.matchState.rotation || 1);
-                setPhase(targetCloudTeam.matchState.phase || 'serve');
-                setLiberoExchanges(targetCloudTeam.matchState.liberoExchanges || {});
-                setLiberoServingRotation(targetCloudTeam.matchState.liberoServingRotation ?? null);
-                setSubHistory(targetCloudTeam.matchState.subHistory || []);
-                setMaxSubs(targetCloudTeam.matchState.maxSubs || 12);
-                setEnforcePositionLock(targetCloudTeam.matchState.enforcePositionLock || false);
-              }
-              if (targetCloudTeam.matchStats) setMatchStats(targetCloudTeam.matchStats);
-              if (Array.isArray(targetCloudTeam.matchHistory)) setMatchHistory(targetCloudTeam.matchHistory);
-              if (Array.isArray(targetCloudTeam.daySchedule)) {
-                setDaySchedule(targetCloudTeam.daySchedule);
-                storageService.saveDaySchedule(targetCloudTeam.daySchedule);
-              }
-              if (Array.isArray(targetCloudTeam.savedLineups)) {
-                setSavedLineupPresets(targetCloudTeam.savedLineups);
-                storageService.saveSavedLineups(targetCloudTeam.savedLineups);
-              }
-
-              // Hydrate Practice Plan, Saved Plan Presets & Favorite Drills (or backfill cloud if local has pre-existing plan)
               const localPlan = storageService.getPracticePlan();
               const localSavedPlans = storageService.getSavedPracticePlans();
               const localFavs = storageService.getFavoriteDrills();
               const backfillUpdates = {};
 
-              if (Array.isArray(targetCloudTeam.practicePlan)) {
-                const normalized = normalizePracticePlanItems(targetCloudTeam.practicePlan);
-                setPracticePlan(normalized);
-                storageService.savePracticePlan(normalized);
-              } else if (localPlan.length > 0) {
+              const hydratedTeamData = { ...targetCloudTeam };
+              if (!Array.isArray(hydratedTeamData.practicePlan) && localPlan.length > 0) {
+                hydratedTeamData.practicePlan = localPlan;
                 backfillUpdates.practicePlan = localPlan;
               }
-
-              if (Array.isArray(targetCloudTeam.savedPracticePlans)) {
-                setSavedPracticePlans(targetCloudTeam.savedPracticePlans);
-                storageService.saveSavedPracticePlans(targetCloudTeam.savedPracticePlans);
-              } else if (localSavedPlans.length > 0) {
+              if (!Array.isArray(hydratedTeamData.savedPracticePlans) && localSavedPlans.length > 0) {
+                hydratedTeamData.savedPracticePlans = localSavedPlans;
                 backfillUpdates.savedPracticePlans = localSavedPlans;
               }
-
-              if (Array.isArray(targetCloudTeam.favoriteDrills)) {
-                setFavoriteDrills(targetCloudTeam.favoriteDrills);
-                storageService.saveFavoriteDrills(targetCloudTeam.favoriteDrills);
-              } else if (localFavs.length > 0) {
+              if (!Array.isArray(hydratedTeamData.favoriteDrills) && localFavs.length > 0) {
+                hydratedTeamData.favoriteDrills = localFavs;
                 backfillUpdates.favoriteDrills = localFavs;
               }
+
+              applyFullSquadStateAtomically(targetCloudTeam.id, hydratedTeamData);
 
               if (Object.keys(backfillUpdates).length > 0) {
                 firebaseService.saveTeamPracticeData(
@@ -454,6 +618,9 @@ export default function App() {
         const data = event?.data;
         if (!data || data.deviceId === currentDeviceId) return;
 
+        // Ignore cross-tab broadcasts intended for a different squad!
+        if (data.teamId && data.teamId !== activeTeamId) return;
+
         if (data.type === 'timeout_called' && data.event) {
           const incomingTO = data.event;
           if (incomingTO.id && incomingTO.id !== lastSeenTimeoutEventIdRef.current) {
@@ -494,10 +661,13 @@ export default function App() {
           }
         }
 
-        // Instant local cross-tab roster sync
+        // Instant local cross-tab roster sync (same squad only, sanitized & deduped)
         if (data.type === 'roster_updated' && Array.isArray(data.roster)) {
-          setRoster(data.roster);
-          storageService.saveRoster(data.roster);
+          const clean = sanitizeRosterForTeam(data.roster, activeTeamId, { stampTeamId: true });
+          isApplyingRemoteUpdateRef.current = true;
+          loadedRosterTeamIdRef.current = activeTeamId;
+          setRoster(clean);
+          storageService.saveRoster(clean);
 
           const pName = data.player?.name || 'Player';
           const actionText = data.action === 'delete_player'
@@ -535,7 +705,7 @@ export default function App() {
     } catch (e) {
       console.warn('BroadcastChannel initialization notice:', e);
     }
-  }, [currentDeviceId, matchStats?.opponentName]);
+  }, [currentDeviceId, activeTeamId, matchStats?.opponentName]);
 
   // -------------------------------------------------------------
   // Hook 2: Dedicated Real-Time Collaborative Listener on Active Squad
@@ -543,11 +713,24 @@ export default function App() {
   useEffect(() => {
     if (!user?.uid || !activeTeamId) return;
 
+    const subscribedTeamId = activeTeamId;
     const unsubscribeSnapshot = firebaseService.subscribeToUserTeam(
       user.uid,
-      activeTeamId,
+      subscribedTeamId,
       (cloudTeam, { hasPendingWrites }) => {
-        if (hasPendingWrites || isHydratingCloudRef.current || !cloudTeam) return;
+        if (
+          hasPendingWrites ||
+          isHydratingCloudRef.current ||
+          isSwitchingTeamRef.current ||
+          !cloudTeam
+        ) {
+          return;
+        }
+
+        // Guard against stale snapshot from a previously active squad
+        if (cloudTeam.id && cloudTeam.id !== subscribedTeamId) {
+          return;
+        }
 
         // Ignore update only if it was written by this EXACT same browser session
         if (cloudTeam.updatedByDeviceId && cloudTeam.updatedByDeviceId === currentDeviceId) {
@@ -722,41 +905,62 @@ export default function App() {
           storageService.saveTeamSettings(cloudTeam.teamSettings);
         }
 
-        // 4. Player Roster (Smart Collaborative Merge)
+        // 4. Player Roster (Squad-Isolated Collaborative Merge — Zero Cross-Squad Bleed)
         if (Array.isArray(cloudTeam.roster)) {
-          setRoster(prevLocal => {
-            if (!Array.isArray(prevLocal) || prevLocal.length === 0) {
-              storageService.saveRoster(cloudTeam.roster);
-              return cloudTeam.roster;
+          const deletedSet = new Set(cloudTeam.deletedPlayerIds || []);
+          const cleanCloudRoster = sanitizeRosterForTeam(
+            cloudTeam.roster.filter((cp) => cp && !deletedSet.has(cp.id)),
+            subscribedTeamId,
+            { stampTeamId: true }
+          );
+
+          setRoster((prevLocal) => {
+            // If previous in-memory roster belonged to a DIFFERENT squad, replace cleanly without merging!
+            const isSameSquadInMemory = loadedRosterTeamIdRef.current === subscribedTeamId;
+            loadedRosterTeamIdRef.current = subscribedTeamId;
+
+            if (!isSameSquadInMemory || !Array.isArray(prevLocal) || prevLocal.length === 0) {
+              storageService.saveRoster(cleanCloudRoster);
+              return cleanCloudRoster;
             }
 
-            const cloudMap = new Map(cloudTeam.roster.map(p => [p.id, p]));
-            const deletedSet = new Set(cloudTeam.deletedPlayerIds || []);
-
-            const isIdentical = prevLocal.length === cloudTeam.roster.length &&
-              prevLocal.every((lp, i) => cloudTeam.roster[i] && lp.id === cloudTeam.roster[i].id && lp.updatedAt === cloudTeam.roster[i].updatedAt);
+            const cloudMap = new Map(cleanCloudRoster.map((p) => [p.id, p]));
+            const isIdentical =
+              prevLocal.length === cleanCloudRoster.length &&
+              prevLocal.every(
+                (lp, i) =>
+                  cleanCloudRoster[i] &&
+                  lp.id === cleanCloudRoster[i].id &&
+                  lp.updatedAt === cleanCloudRoster[i].updatedAt
+              );
 
             if (isIdentical) return prevLocal;
 
-            const merged = [];
-            cloudTeam.roster.forEach(cp => {
-              if (!deletedSet.has(cp.id)) {
-                merged.push(cp);
-              }
+            const mergedMap = new Map();
+            cleanCloudRoster.forEach((cp) => {
+              mergedMap.set(cp.id, cp);
             });
 
-            // Preserve newly created local players that haven't reached cloud yet
-            prevLocal.forEach(lp => {
-              if (!cloudMap.has(lp.id) && !deletedSet.has(lp.id)) {
-                const isVeryRecent = lp.updatedAt && (Date.now() - new Date(lp.updatedAt).getTime()) < 15000;
-                if (isVeryRecent) {
-                  merged.unshift(lp);
+            // Only preserve very recent local additions that explicitly belong to THIS SAME squad
+            prevLocal.forEach((lp) => {
+              if (
+                lp &&
+                lp.id &&
+                lp.teamId === subscribedTeamId &&
+                !cloudMap.has(lp.id) &&
+                !deletedSet.has(lp.id)
+              ) {
+                const isVeryRecent =
+                  lp.updatedAt && Date.now() - new Date(lp.updatedAt).getTime() < 12000;
+                if (isVeryRecent && !mergedMap.has(lp.id)) {
+                  mergedMap.set(lp.id, lp);
                 }
               }
             });
 
-            storageService.saveRoster(merged);
-            return merged;
+            const finalMerged = Array.from(mergedMap.values());
+            storageService.saveRoster(finalMerged);
+            return finalMerged;
           });
         }
 
@@ -863,17 +1067,33 @@ export default function App() {
   }, [user?.uid, activeTeamId, currentDeviceId, matchStats?.setNumber]);
 
   // -------------------------------------------------------------
-  // Real-Time Local Persistence + Google Cloud Auto-Save (Debounced)
+  // Real-Time Local Persistence + Google Cloud Auto-Save (Debounced & Squad-Locked)
   // -------------------------------------------------------------
   const performCloudAutoSync = useCallback((fullBundle) => {
-    if (!user?.uid || isHydratingCloudRef.current || isApplyingRemoteUpdateRef.current) return;
+    if (
+      !user?.uid ||
+      isHydratingCloudRef.current ||
+      isApplyingRemoteUpdateRef.current ||
+      isSwitchingTeamRef.current
+    ) {
+      return;
+    }
 
     if (syncTimeoutRef.current) {
       clearTimeout(syncTimeoutRef.current);
+      syncTimeoutRef.current = null;
     }
 
+    const scheduledTeamId = fullBundle.teamId;
     setSyncStatus('syncing');
     syncTimeoutRef.current = setTimeout(async () => {
+      // Abort if user switched squads while debounce timer was waiting!
+      if (
+        isSwitchingTeamRef.current ||
+        loadedRosterTeamIdRef.current !== scheduledTeamId
+      ) {
+        return;
+      }
       try {
         const res = await firebaseService.syncFullTeamToCloud(user.uid, fullBundle, user, currentDeviceId);
         if (res.success) {
@@ -889,11 +1109,17 @@ export default function App() {
     }, 400);
   }, [user, currentDeviceId]);
 
-  // Sync state changes locally and trigger debounced cloud sync
+  // Sync state changes locally and trigger debounced cloud sync ONLY when roster matches activeTeamId
   useEffect(() => {
-    storageService.saveRoster(roster);
+    // Hard barrier: Never persist or upload if mid-switch or if roster belongs to outgoing squad!
+    if (isSwitchingTeamRef.current || loadedRosterTeamIdRef.current !== activeTeamId) {
+      return;
+    }
+
+    const cleanRoster = sanitizeRosterForTeam(roster, activeTeamId, { stampTeamId: true });
+    storageService.saveRoster(cleanRoster);
     storageService.saveTeamSettings(teamSettings);
-    storageService.saveMatchState({
+    const nextMatchState = {
       lineup,
       startingLineup,
       rotation,
@@ -903,36 +1129,20 @@ export default function App() {
       subHistory,
       maxSubs,
       enforcePositionLock
-    });
+    };
+    storageService.saveMatchState(nextMatchState);
     storageService.saveMatchStats(matchStats);
     storageService.saveMatchHistory(matchHistory);
 
-    // If this state change was caused by receiving a remote snapshot, consume the flag and don't re-upload
-    if (isApplyingRemoteUpdateRef.current) {
-      isApplyingRemoteUpdateRef.current = false;
-      return;
-    }
-
     const activeTeamObj = teams.find(t => t.id === activeTeamId);
-
     const fullBundle = {
       teamId: activeTeamId,
       shareCode: activeTeamObj?.shareCode || '',
       ownerId: activeTeamObj?.ownerId || user?.uid,
       ownerName: activeTeamObj?.ownerName || user?.displayName || 'Coach',
       teamSettings,
-      roster,
-      matchState: {
-        lineup,
-        startingLineup,
-        rotation,
-        phase,
-        liberoExchanges,
-        liberoServingRotation,
-        subHistory,
-        maxSubs,
-        enforcePositionLock
-      },
+      roster: cleanRoster,
+      matchState: nextMatchState,
       matchStats,
       matchHistory,
       daySchedule,
@@ -943,6 +1153,14 @@ export default function App() {
       updatedAt: new Date().toISOString(),
       updatedByDeviceId: currentDeviceId
     };
+
+    storageService.saveTeamBundleCache(activeTeamId, fullBundle);
+
+    // If this state change was caused by receiving a remote snapshot or squad switch, consume the flag and don't re-upload
+    if (isApplyingRemoteUpdateRef.current) {
+      isApplyingRemoteUpdateRef.current = false;
+      return;
+    }
 
     performCloudAutoSync(fullBundle);
   }, [
@@ -1200,151 +1418,172 @@ export default function App() {
   };
 
   // -------------------------------------------------------------
-  // Team Management & Sharing Handlers
+  // Team Management & Sharing Handlers (Race-Free Atomic Squad Switching)
   // -------------------------------------------------------------
+  const buildLiveOutgoingBundle = (outgoingTeamId) => {
+    const outgoingMeta = teams.find((t) => t.id === outgoingTeamId);
+    const cleanOutgoingRoster = sanitizeRosterForTeam(roster, outgoingTeamId, {
+      stampTeamId: true
+    });
+    return {
+      teamId: outgoingTeamId,
+      shareCode: outgoingMeta?.shareCode || '',
+      ownerId: outgoingMeta?.ownerId || user?.uid,
+      ownerName: outgoingMeta?.ownerName || user?.displayName || 'Coach',
+      teamSettings,
+      roster: cleanOutgoingRoster,
+      matchState: {
+        lineup,
+        startingLineup,
+        rotation,
+        phase,
+        liberoExchanges,
+        liberoServingRotation,
+        subHistory,
+        maxSubs,
+        enforcePositionLock
+      },
+      matchStats,
+      matchHistory,
+      daySchedule,
+      savedLineups: savedLineupPresets,
+      practicePlan,
+      savedPracticePlans,
+      favoriteDrills,
+      updatedAt: new Date().toISOString(),
+      updatedByDeviceId: currentDeviceId
+    };
+  };
+
   const handleSelectTeam = async (targetTeamId) => {
-    if (targetTeamId === activeTeamId) return;
+    if (!targetTeamId || targetTeamId === activeTeamId) return;
 
-    // 1. Save current team bundle before switching
-    const currentBundle = storageService.getFullTeamBundle(activeTeamId);
-    if (user?.uid) {
-      await firebaseService.syncFullTeamToCloud(user.uid, currentBundle, user, currentDeviceId);
+    const seq = ++switchSeqRef.current;
+    const outgoingTeamId = activeTeamId;
+
+    // 1. Engage squad-switch lock & cancel any pending debounced auto-sync immediately
+    isSwitchingTeamRef.current = true;
+    if (syncTimeoutRef.current) {
+      clearTimeout(syncTimeoutRef.current);
+      syncTimeoutRef.current = null;
     }
 
-    // 2. Fetch target team data
-    setActiveTeamId(targetTeamId);
-    storageService.setActiveTeamId(targetTeamId);
-
-    if (user?.uid) {
-      setSyncStatus('syncing');
-      const res = await firebaseService.fetchTeamDataFromCloud(user.uid, targetTeamId);
-      if (res.success && res.data) {
-        const d = res.data;
-        isApplyingRemoteUpdateRef.current = true;
-        if (d.teamSettings) setTeamSettings(d.teamSettings);
-        if (Array.isArray(d.roster)) setRoster(d.roster);
-        if (d.matchState?.lineup) {
-          setLineup(d.matchState.lineup);
-          setStartingLineup(d.matchState.startingLineup || d.matchState.lineup);
-          setRotation(d.matchState.rotation || 1);
-          setPhase(d.matchState.phase || 'serve');
-          setLiberoExchanges(d.matchState.liberoExchanges || {});
-          setLiberoServingRotation(d.matchState.liberoServingRotation ?? null);
-          setSubHistory(d.matchState.subHistory || []);
-          setMaxSubs(d.matchState.maxSubs || 12);
-          setEnforcePositionLock(d.matchState.enforcePositionLock || false);
-        } else {
-          const newLineup = getDefaultLineup(d.roster || []);
-          setLineup(newLineup);
-          setStartingLineup(newLineup);
-          setRotation(1);
-          setPhase('serve');
+    try {
+      // 2. Snapshot & persist the outgoing squad cleanly under its OWN teamId BEFORE changing activeTeamId!
+      if (outgoingTeamId && loadedRosterTeamIdRef.current === outgoingTeamId) {
+        const outgoingBundle = buildLiveOutgoingBundle(outgoingTeamId);
+        storageService.saveTeamBundleCache(outgoingTeamId, outgoingBundle);
+        if (user?.uid) {
+          firebaseService
+            .syncFullTeamToCloud(user.uid, outgoingBundle, user, currentDeviceId)
+            .catch(() => {});
         }
-        if (d.matchStats) setMatchStats(d.matchStats);
-        if (Array.isArray(d.matchHistory)) setMatchHistory(d.matchHistory);
-        if (Array.isArray(d.daySchedule)) {
-          setDaySchedule(d.daySchedule);
-          storageService.saveDaySchedule(d.daySchedule);
-        }
-        if (Array.isArray(d.savedLineups)) {
-          setSavedLineupPresets(d.savedLineups);
-          storageService.saveSavedLineups(d.savedLineups);
-        }
-        if (Array.isArray(d.practicePlan)) {
-          const norm = normalizePracticePlanItems(d.practicePlan);
-          setPracticePlan(norm);
-          storageService.savePracticePlan(norm);
-        } else {
-          setPracticePlan([]);
-          storageService.savePracticePlan([]);
-        }
-        if (Array.isArray(d.savedPracticePlans)) {
-          setSavedPracticePlans(d.savedPracticePlans);
-          storageService.saveSavedPracticePlans(d.savedPracticePlans);
-        } else {
-          setSavedPracticePlans([]);
-          storageService.saveSavedPracticePlans([]);
-        }
-        if (Array.isArray(d.favoriteDrills)) {
-          setFavoriteDrills(d.favoriteDrills);
-          storageService.saveFavoriteDrills(d.favoriteDrills);
-        }
-        setSyncStatus('synced');
-        setLastSyncTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
-        return;
       }
-    }
 
-    const targetTeam = teams.find(t => t.id === targetTeamId);
-    if (targetTeam) {
-      const updatedSettings = {
-        teamName: targetTeam.teamName,
-        season: targetTeam.season,
-        primaryColor: targetTeam.primaryColor || '#ff6b35',
-        secondaryColor: targetTeam.secondaryColor || '#1e3a8a',
-        liberoColor: targetTeam.liberoColor || '#8b5cf6'
-      };
-      setTeamSettings(updatedSettings);
+      // 3. Fetch target squad data from Cloud BEFORE updating activeTeamId (with per-team local cache fallback)
+      let resolvedTargetData = null;
+      const targetTeamMeta = teams.find((t) => t.id === targetTeamId) || null;
+
+      if (user?.uid) {
+        setSyncStatus('syncing');
+        const res = await firebaseService.fetchTeamDataFromCloud(user.uid, targetTeamId);
+        if (seq !== switchSeqRef.current) return; // Superseded by a newer click
+        if (res.success && res.data) {
+          resolvedTargetData = res.data;
+        }
+      }
+
+      if (!resolvedTargetData) {
+        resolvedTargetData = storageService.getTeamBundleCache(targetTeamId) || {
+          teamId: targetTeamId,
+          roster: []
+        };
+      }
+
+      // 4. Atomically apply targetTeamId + target roster + target lineups/stats in a single render batch
+      applyFullSquadStateAtomically(targetTeamId, resolvedTargetData, targetTeamMeta);
+
+      setSyncStatus('synced');
+      setLastSyncTime(
+        new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      );
+    } finally {
+      if (seq === switchSeqRef.current) {
+        setTimeout(() => {
+          if (seq === switchSeqRef.current) {
+            isSwitchingTeamRef.current = false;
+          }
+        }, 80);
+      }
     }
   };
 
   const handleCreateTeam = async (newTeamPayload) => {
-    const newTeamId = newTeamPayload.id || `team-${Date.now()}`;
-    const newShareCode = firebaseService.generateShareCode();
+    const seq = ++switchSeqRef.current;
+    const outgoingTeamId = activeTeamId;
 
-    const newSettings = {
-      teamName: newTeamPayload.teamName,
-      season: newTeamPayload.season,
-      primaryColor: newTeamPayload.primaryColor,
-      secondaryColor: newTeamPayload.secondaryColor,
-      liberoColor: newTeamPayload.liberoColor
-    };
+    isSwitchingTeamRef.current = true;
+    if (syncTimeoutRef.current) {
+      clearTimeout(syncTimeoutRef.current);
+      syncTimeoutRef.current = null;
+    }
 
-    const initialTeamRoster = newTeamPayload.cloneRoster ? [...roster] : [];
-    const newLineup = getDefaultLineup(initialTeamRoster);
+    try {
+      // Save outgoing squad first so nothing is lost
+      if (outgoingTeamId && loadedRosterTeamIdRef.current === outgoingTeamId) {
+        const outgoingBundle = buildLiveOutgoingBundle(outgoingTeamId);
+        storageService.saveTeamBundleCache(outgoingTeamId, outgoingBundle);
+        if (user?.uid) {
+          firebaseService
+            .syncFullTeamToCloud(user.uid, outgoingBundle, user, currentDeviceId)
+            .catch(() => {});
+        }
+      }
 
-    const newTeamEntry = {
-      id: newTeamId,
-      teamName: newTeamPayload.teamName,
-      season: newTeamPayload.season,
-      primaryColor: newTeamPayload.primaryColor,
-      secondaryColor: newTeamPayload.secondaryColor,
-      liberoColor: newTeamPayload.liberoColor,
-      shareCode: newShareCode,
-      role: 'owner',
-      ownerId: user?.uid,
-      ownerName: user?.displayName || 'Coach',
-      updatedAt: new Date().toISOString()
-    };
+      const newTeamId = newTeamPayload.id || `team-${Date.now()}`;
+      const newShareCode = firebaseService.generateShareCode();
 
-    const updatedTeams = [newTeamEntry, ...teams];
-    setTeams(updatedTeams);
-    storageService.saveTeamsList(updatedTeams);
+      const newSettings = {
+        teamName: newTeamPayload.teamName,
+        season: newTeamPayload.season,
+        primaryColor: newTeamPayload.primaryColor,
+        secondaryColor: newTeamPayload.secondaryColor,
+        liberoColor: newTeamPayload.liberoColor
+      };
 
-    // Set new team as active
-    setActiveTeamId(newTeamId);
-    storageService.setActiveTeamId(newTeamId);
-    setTeamSettings(newSettings);
-    setRoster(initialTeamRoster);
-    setLineup(newLineup);
-    setStartingLineup(newLineup);
-    setRotation(1);
-    setPhase('serve');
-    setLiberoExchanges({});
-    setLiberoServingRotation(null);
-    setSubHistory([]);
-    setMatchStats(storageService.resetFullMatch());
-    setMatchHistory([]);
+      // If coach explicitly checked cloneRoster, mint FRESH unique player IDs stamped with newTeamId!
+      const { clonedRoster: initialTeamRoster } = newTeamPayload.cloneRoster
+        ? cloneRosterWithFreshIds(roster, newTeamId)
+        : { clonedRoster: [] };
+      const newLineup = getDefaultLineup(initialTeamRoster);
+      const freshMatchStats = { ...INITIAL_MATCH_STATS };
 
-    // Sync to cloud
-    if (user?.uid) {
-      const bundle = {
+      const newTeamEntry = {
+        id: newTeamId,
+        teamName: newTeamPayload.teamName,
+        season: newTeamPayload.season,
+        primaryColor: newTeamPayload.primaryColor,
+        secondaryColor: newTeamPayload.secondaryColor,
+        liberoColor: newTeamPayload.liberoColor,
+        shareCode: newShareCode,
+        role: 'owner',
+        ownerId: user?.uid,
+        ownerName: user?.displayName || 'Coach',
+        updatedAt: new Date().toISOString()
+      };
+
+      const updatedTeams = [newTeamEntry, ...teams];
+      setTeams(updatedTeams);
+      storageService.saveTeamsList(updatedTeams);
+
+      const newSquadBundle = {
         teamId: newTeamId,
         shareCode: newShareCode,
-        ownerId: user.uid,
-        ownerName: user.displayName || 'Coach',
+        ownerId: user?.uid,
+        ownerName: user?.displayName || 'Coach',
         teamSettings: newSettings,
         roster: initialTeamRoster,
+        authoritativeRoster: true,
         matchState: {
           lineup: newLineup,
           startingLineup: newLineup,
@@ -1356,12 +1595,35 @@ export default function App() {
           maxSubs: 12,
           enforcePositionLock: false
         },
-        matchStats: storageService.resetFullMatch(),
+        matchStats: freshMatchStats,
         matchHistory: [],
+        daySchedule: DEFAULT_DAY_SCHEDULE,
+        savedLineups: [],
+        practicePlan: [],
+        savedPracticePlans: [],
+        favoriteDrills,
         updatedAt: new Date().toISOString(),
         updatedByDeviceId: currentDeviceId
       };
-      await firebaseService.syncFullTeamToCloud(user.uid, bundle, user, currentDeviceId);
+
+      applyFullSquadStateAtomically(newTeamId, newSquadBundle, newTeamEntry);
+
+      if (user?.uid) {
+        await firebaseService.syncFullTeamToCloud(
+          user.uid,
+          newSquadBundle,
+          user,
+          currentDeviceId
+        );
+      }
+    } finally {
+      if (seq === switchSeqRef.current) {
+        setTimeout(() => {
+          if (seq === switchSeqRef.current) {
+            isSwitchingTeamRef.current = false;
+          }
+        }, 80);
+      }
     }
   };
 
@@ -1371,81 +1633,64 @@ export default function App() {
       return { success: false, error: 'Please sign in with your Google account first.' };
     }
 
-    const res = await firebaseService.joinTeamWithCode(user, shareCode);
-    if (res.success && res.team) {
-      const joined = res.team;
-      const joinedEntry = {
-        id: joined.id,
-        teamName: joined.teamSettings?.teamName || joined.teamName || 'Shared Squad',
-        season: joined.teamSettings?.season || joined.season || '2026',
-        primaryColor: joined.teamSettings?.primaryColor || joined.primaryColor || '#ff6b35',
-        secondaryColor: joined.teamSettings?.secondaryColor || joined.secondaryColor || '#1e3a8a',
-        liberoColor: joined.teamSettings?.liberoColor || joined.liberoColor || '#8b5cf6',
-        shareCode: joined.shareCode || shareCode.toUpperCase(),
-        role: 'coach',
-        ownerId: joined.ownerId,
-        ownerName: joined.ownerName || 'Head Coach',
-        members: joined.members || {},
-        updatedAt: new Date().toISOString()
-      };
-
-      const existingIndex = teams.findIndex(t => t.id === joined.id);
-      let updatedTeams;
-      if (existingIndex >= 0) {
-        updatedTeams = [...teams];
-        updatedTeams[existingIndex] = joinedEntry;
-      } else {
-        updatedTeams = [joinedEntry, ...teams];
-      }
-
-      setTeams(updatedTeams);
-      storageService.saveTeamsList(updatedTeams);
-
-      // Switch active squad to joined team
-      setActiveTeamId(joined.id);
-      storageService.setActiveTeamId(joined.id);
-
-      isApplyingRemoteUpdateRef.current = true;
-      if (joined.teamSettings) setTeamSettings(joined.teamSettings);
-      if (Array.isArray(joined.roster)) setRoster(joined.roster);
-      if (joined.matchState?.lineup) {
-        setLineup(joined.matchState.lineup);
-        setStartingLineup(joined.matchState.startingLineup || joined.matchState.lineup);
-        setRotation(joined.matchState.rotation || 1);
-        setPhase(joined.matchState.phase || 'serve');
-        setLiberoExchanges(joined.matchState.liberoExchanges || {});
-        setLiberoServingRotation(joined.matchState.liberoServingRotation ?? null);
-        setSubHistory(joined.matchState.subHistory || []);
-        setMaxSubs(joined.matchState.maxSubs || 12);
-        setEnforcePositionLock(joined.matchState.enforcePositionLock || false);
-      }
-      if (joined.matchStats) setMatchStats(joined.matchStats);
-      if (Array.isArray(joined.matchHistory)) setMatchHistory(joined.matchHistory);
-      if (Array.isArray(joined.daySchedule)) {
-        setDaySchedule(joined.daySchedule);
-        storageService.saveDaySchedule(joined.daySchedule);
-      }
-      if (Array.isArray(joined.savedLineups)) {
-        setSavedLineupPresets(joined.savedLineups);
-        storageService.saveSavedLineups(joined.savedLineups);
-      }
-      if (Array.isArray(joined.practicePlan)) {
-        const norm = normalizePracticePlanItems(joined.practicePlan);
-        setPracticePlan(norm);
-        storageService.savePracticePlan(norm);
-      }
-      if (Array.isArray(joined.savedPracticePlans)) {
-        setSavedPracticePlans(joined.savedPracticePlans);
-        storageService.saveSavedPracticePlans(joined.savedPracticePlans);
-      }
-      if (Array.isArray(joined.favoriteDrills)) {
-        setFavoriteDrills(joined.favoriteDrills);
-        storageService.saveFavoriteDrills(joined.favoriteDrills);
-      }
-
-      return { success: true, team: joined };
+    const seq = ++switchSeqRef.current;
+    const outgoingTeamId = activeTeamId;
+    isSwitchingTeamRef.current = true;
+    if (syncTimeoutRef.current) {
+      clearTimeout(syncTimeoutRef.current);
+      syncTimeoutRef.current = null;
     }
-    return res;
+
+    try {
+      if (outgoingTeamId && loadedRosterTeamIdRef.current === outgoingTeamId) {
+        const outgoingBundle = buildLiveOutgoingBundle(outgoingTeamId);
+        storageService.saveTeamBundleCache(outgoingTeamId, outgoingBundle);
+      }
+
+      const res = await firebaseService.joinTeamWithCode(user, shareCode);
+      if (res.success && res.team) {
+        const joined = res.team;
+        const joinedEntry = {
+          id: joined.id,
+          teamName: joined.teamSettings?.teamName || joined.teamName || 'Shared Squad',
+          season: joined.teamSettings?.season || joined.season || '2026',
+          primaryColor: joined.teamSettings?.primaryColor || joined.primaryColor || '#ff6b35',
+          secondaryColor: joined.teamSettings?.secondaryColor || joined.secondaryColor || '#1e3a8a',
+          liberoColor: joined.teamSettings?.liberoColor || joined.liberoColor || '#8b5cf6',
+          shareCode: joined.shareCode || shareCode.toUpperCase(),
+          role: 'coach',
+          ownerId: joined.ownerId,
+          ownerName: joined.ownerName || 'Head Coach',
+          members: joined.members || {},
+          updatedAt: new Date().toISOString()
+        };
+
+        setTeams((prev) => {
+          const existingIndex = prev.findIndex((t) => t.id === joined.id);
+          let updatedTeams;
+          if (existingIndex >= 0) {
+            updatedTeams = [...prev];
+            updatedTeams[existingIndex] = joinedEntry;
+          } else {
+            updatedTeams = [joinedEntry, ...prev];
+          }
+          storageService.saveTeamsList(updatedTeams);
+          return updatedTeams;
+        });
+
+        applyFullSquadStateAtomically(joined.id, joined, joinedEntry);
+        return { success: true, team: joined };
+      }
+      return res;
+    } finally {
+      if (seq === switchSeqRef.current) {
+        setTimeout(() => {
+          if (seq === switchSeqRef.current) {
+            isSwitchingTeamRef.current = false;
+          }
+        }, 80);
+      }
+    }
   };
 
   const handleShareCodeGenerated = (teamId, code) => {
@@ -1468,21 +1713,65 @@ export default function App() {
       updatedAt: new Date().toISOString()
     };
 
+    // Read the ACTUAL target team's data (not activeTeamId if duplicating a non-active squad!)
+    let sourceBundle = null;
+    if (targetTeam.id === activeTeamId && loadedRosterTeamIdRef.current === activeTeamId) {
+      sourceBundle = buildLiveOutgoingBundle(activeTeamId);
+    } else if (user?.uid) {
+      const cloudRes = await firebaseService.fetchTeamDataFromCloud(user.uid, targetTeam.id);
+      if (cloudRes.success && cloudRes.data) sourceBundle = cloudRes.data;
+    }
+    if (!sourceBundle) {
+      sourceBundle = storageService.getTeamBundleCache(targetTeam.id) || { roster: [] };
+    }
+
+    const { clonedRoster, idMap } = cloneRosterWithFreshIds(
+      sourceBundle.roster || [],
+      newTeamId
+    );
+    const remapLineup = (ln) => {
+      if (!ln || typeof ln !== 'object') return getDefaultLineup(clonedRoster);
+      const next = {};
+      ['pos1', 'pos2', 'pos3', 'pos4', 'pos5', 'pos6'].forEach((k) => {
+        next[k] = ln[k] && idMap[ln[k]] ? idMap[ln[k]] : null;
+      });
+      return next;
+    };
+
+    const dupBundle = {
+      ...sourceBundle,
+      teamId: newTeamId,
+      shareCode: newTeamEntry.shareCode,
+      teamSettings: {
+        ...(sourceBundle.teamSettings || {}),
+        teamName: `${targetTeam.teamName} (Copy)`,
+        season: targetTeam.season || sourceBundle.teamSettings?.season || '2026',
+        primaryColor: targetTeam.primaryColor || sourceBundle.teamSettings?.primaryColor || '#ff6b35',
+        secondaryColor: targetTeam.secondaryColor || sourceBundle.teamSettings?.secondaryColor || '#1e3a8a',
+        liberoColor: targetTeam.liberoColor || sourceBundle.teamSettings?.liberoColor || '#8b5cf6'
+      },
+      roster: clonedRoster,
+      authoritativeRoster: true,
+      matchState: {
+        ...(sourceBundle.matchState || {}),
+        lineup: remapLineup(sourceBundle.matchState?.lineup),
+        startingLineup: remapLineup(sourceBundle.matchState?.startingLineup),
+        liberoExchanges: {},
+        subHistory: []
+      },
+      matchHistory: [],
+      updatedAt: new Date().toISOString(),
+      updatedByDeviceId: currentDeviceId
+    };
+
+    storageService.saveTeamBundleCache(newTeamId, dupBundle);
+
     const updatedTeams = [newTeamEntry, ...teams];
     setTeams(updatedTeams);
     storageService.saveTeamsList(updatedTeams);
 
     if (user?.uid) {
-      const bundle = storageService.getFullTeamBundle(activeTeamId);
-      await firebaseService.syncFullTeamToCloud(user.uid, {
-        ...bundle,
-        teamId: newTeamId,
-        shareCode: newTeamEntry.shareCode,
-        teamSettings: {
-          ...bundle.teamSettings,
-          teamName: `${targetTeam.teamName} (Copy)`
-        }
-      }, user, currentDeviceId);
+      await firebaseService.syncFullTeamToCloud(user.uid, dupBundle, user, currentDeviceId);
     }
     confetti({ particleCount: 30, spread: 50, origin: { y: 0.5 } });
   };
@@ -1491,13 +1780,14 @@ export default function App() {
     const updated = teams.filter(t => t.id !== teamIdToDelete);
     setTeams(updated);
     storageService.saveTeamsList(updated);
+    storageService.deleteTeamBundleCache(teamIdToDelete);
 
     if (user?.uid) {
       await firebaseService.deleteTeamFromCloud(user.uid, teamIdToDelete);
     }
 
     if (activeTeamId === teamIdToDelete && updated.length > 0) {
-      handleSelectTeam(updated[0].id);
+      await handleSelectTeam(updated[0].id);
     }
   };
 
@@ -1506,8 +1796,16 @@ export default function App() {
     setTeamToShare(target);
     setIsShareModalOpen(true);
 
-    if (user?.uid) {
-      const currentBundle = storageService.getFullTeamBundle(target.id || activeTeamId);
+    // Only sync full live bundle when sharing the currently active, fully loaded squad.
+    // Never upload activeTeamId's state into a different squad's Firestore document.
+    const targetId = target?.id || activeTeamId;
+    if (
+      user?.uid &&
+      targetId === activeTeamId &&
+      !isSwitchingTeamRef.current &&
+      loadedRosterTeamIdRef.current === activeTeamId
+    ) {
+      const currentBundle = buildLiveOutgoingBundle(activeTeamId);
       await firebaseService.syncFullTeamToCloud(user.uid, currentBundle, user, currentDeviceId);
     }
   };
@@ -1517,11 +1815,22 @@ export default function App() {
       setIsAuthModalOpen(true);
       return;
     }
+    if (isSwitchingTeamRef.current || loadedRosterTeamIdRef.current !== activeTeamId) {
+      return;
+    }
 
+    const syncTeamId = activeTeamId;
     setSyncStatus('syncing');
     try {
+      let effectivePracticePlan = practicePlan;
+      let effectiveSavedPlans = savedPracticePlans;
+
       // Check latest cloud snapshot first so an asleep/empty device never overwrites a co-coach's or laptop's practice plan
-      const cloudRes = await firebaseService.fetchTeamDataFromCloud(user.uid, activeTeamId);
+      const cloudRes = await firebaseService.fetchTeamDataFromCloud(user.uid, syncTeamId);
+      if (isSwitchingTeamRef.current || loadedRosterTeamIdRef.current !== syncTeamId) {
+        return;
+      }
+
       if (cloudRes.success && cloudRes.data) {
         const cd = cloudRes.data;
         if (options?.pullOnly) {
@@ -1545,18 +1854,25 @@ export default function App() {
         }
 
         // If local practicePlan is empty while cloud has drills, adopt cloud's plan before syncing
-        if (practicePlan.length === 0 && Array.isArray(cd.practicePlan) && cd.practicePlan.length > 0) {
+        if (effectivePracticePlan.length === 0 && Array.isArray(cd.practicePlan) && cd.practicePlan.length > 0) {
           const norm = normalizePracticePlanItems(cd.practicePlan);
+          effectivePracticePlan = norm;
           setPracticePlan(norm);
           storageService.savePracticePlan(norm);
         }
-        if (savedPracticePlans.length === 0 && Array.isArray(cd.savedPracticePlans) && cd.savedPracticePlans.length > 0) {
+        if (effectiveSavedPlans.length === 0 && Array.isArray(cd.savedPracticePlans) && cd.savedPracticePlans.length > 0) {
+          effectiveSavedPlans = cd.savedPracticePlans;
           setSavedPracticePlans(cd.savedPracticePlans);
           storageService.saveSavedPracticePlans(cd.savedPracticePlans);
         }
       }
 
-      const bundle = storageService.getFullTeamBundle(activeTeamId);
+      const bundle = {
+        ...buildLiveOutgoingBundle(syncTeamId),
+        practicePlan: effectivePracticePlan,
+        savedPracticePlans: effectiveSavedPlans
+      };
+      storageService.saveTeamBundleCache(syncTeamId, bundle);
       const res = await firebaseService.syncFullTeamToCloud(user.uid, bundle, user, currentDeviceId);
       if (res.success) {
         setSyncStatus('synced');
@@ -2401,10 +2717,15 @@ export default function App() {
   // Cross-Device Practice Plan, Saved Plans & Favorite Drills Sync
   // -------------------------------------------------------------
   const pushPracticeUpdatesToCloud = useCallback((updates) => {
+    if (isSwitchingTeamRef.current || loadedRosterTeamIdRef.current !== activeTeamId) {
+      return;
+    }
+
     if (syncChannelRef.current) {
       try {
         syncChannelRef.current.postMessage({
           type: 'practice_plan_updated',
+          teamId: activeTeamId,
           ...updates,
           deviceId: currentDeviceId
         });
@@ -2572,14 +2893,15 @@ export default function App() {
 
   const handleUpdateRosterPlayerStatus = (playerId, updates) => {
     let targetPlayer = null;
-    const currentRoster = Array.isArray(roster) ? roster : [];
+    const currentRoster = sanitizeRosterForTeam(roster, activeTeamId, { stampTeamId: true });
     const updatedRoster = currentRoster.map(p => {
       if (p.id === playerId) {
-        targetPlayer = { ...p, ...updates, updatedAt: new Date().toISOString() };
+        targetPlayer = { ...p, ...updates, teamId: activeTeamId, updatedAt: new Date().toISOString() };
         return targetPlayer;
       }
       return p;
     });
+    loadedRosterTeamIdRef.current = activeTeamId;
     setRoster(updatedRoster);
     storageService.saveRoster(updatedRoster);
 
@@ -2587,6 +2909,7 @@ export default function App() {
       try {
         syncChannelRef.current.postMessage({
           type: 'roster_updated',
+          teamId: activeTeamId,
           action: 'update_player',
           player: targetPlayer,
           roster: updatedRoster,
@@ -2639,10 +2962,11 @@ export default function App() {
     const fullPlayerData = {
       ...playerData,
       id: playerId,
+      teamId: activeTeamId,
       updatedAt: new Date().toISOString()
     };
 
-    const currentRoster = Array.isArray(roster) ? roster : [];
+    const currentRoster = sanitizeRosterForTeam(roster, activeTeamId, { stampTeamId: true });
     const isEdit = Boolean(playerToEdit || currentRoster.some(p => p.id === playerId));
     let nextRoster = isEdit
       ? currentRoster.map(p => p.id === playerId ? fullPlayerData : p)
@@ -2653,6 +2977,7 @@ export default function App() {
     }
 
     // 1. Synchronously update local React state & storage
+    loadedRosterTeamIdRef.current = activeTeamId;
     setRoster(nextRoster);
     storageService.saveRoster(nextRoster);
 
@@ -2667,6 +2992,7 @@ export default function App() {
       try {
         syncChannelRef.current.postMessage({
           type: 'roster_updated',
+          teamId: activeTeamId,
           action: isEdit ? 'update_player' : 'add_player',
           player: fullPlayerData,
           roster: nextRoster,
@@ -2690,8 +3016,9 @@ export default function App() {
 
   const handleDeletePlayer = (id) => {
     if (window.confirm('Are you sure you want to remove this player from the roster?')) {
-      const currentRoster = Array.isArray(roster) ? roster : [];
+      const currentRoster = sanitizeRosterForTeam(roster, activeTeamId, { stampTeamId: true });
       const nextRoster = currentRoster.filter(p => p.id !== id);
+      loadedRosterTeamIdRef.current = activeTeamId;
       setRoster(nextRoster);
       storageService.saveRoster(nextRoster);
 
@@ -2719,6 +3046,7 @@ export default function App() {
         try {
           syncChannelRef.current.postMessage({
             type: 'roster_updated',
+            teamId: activeTeamId,
             action: 'delete_player',
             playerId: id,
             roster: nextRoster,
@@ -2756,11 +3084,12 @@ export default function App() {
 
   const handleUpdatePlayerPosition = (playerId, targetPosition) => {
     let updatedPlayer = null;
-    const currentRoster = Array.isArray(roster) ? roster : [];
+    const currentRoster = sanitizeRosterForTeam(roster, activeTeamId, { stampTeamId: true });
     const nextRoster = currentRoster.map(p => {
       if (p.id === playerId) {
         updatedPlayer = {
           ...p,
+          teamId: activeTeamId,
           position: targetPosition,
           isLibero: targetPosition === 'Libero',
           updatedAt: new Date().toISOString()
@@ -2769,6 +3098,7 @@ export default function App() {
       }
       return p;
     });
+    loadedRosterTeamIdRef.current = activeTeamId;
     setRoster(nextRoster);
     storageService.saveRoster(nextRoster);
 
@@ -2783,13 +3113,15 @@ export default function App() {
     const newPlayer = {
       ...player,
       id: `p-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      teamId: activeTeamId,
       name: `${player.name} (Copy)`,
       number: nextNumber,
       isCaptain: false,
       updatedAt: new Date().toISOString()
     };
-    const currentRoster = Array.isArray(roster) ? roster : [];
+    const currentRoster = sanitizeRosterForTeam(roster, activeTeamId, { stampTeamId: true });
     const nextRoster = [newPlayer, ...currentRoster];
+    loadedRosterTeamIdRef.current = activeTeamId;
     setRoster(nextRoster);
     storageService.saveRoster(nextRoster);
 
@@ -2797,6 +3129,105 @@ export default function App() {
       firebaseService.saveRosterPlayer(activeTeamId, user, newPlayer, currentDeviceId).catch(() => {});
     }
     syncCloudImmediately({ roster: nextRoster });
+  };
+
+  // Detect any duplicate players (identical name + jersey number) left over from prior syncs
+  const duplicateRosterSummary = (() => {
+    if (!Array.isArray(roster) || roster.length < 2) return { duplicateCount: 0, removeIds: [] };
+    const seenKeyToKept = new Map();
+    const removeIds = [];
+    const remapToKeptId = {};
+
+    roster.forEach((p) => {
+      if (!p || !p.id) return;
+      const key = `${String(p.name || '').trim().toLowerCase()}::${String(p.number ?? '')}`;
+      const existing = seenKeyToKept.get(key);
+      if (!existing) {
+        seenKeyToKept.set(key, p);
+      } else {
+        const prevT = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+        const nextT = p.updatedAt ? new Date(p.updatedAt).getTime() : 0;
+        if (nextT > prevT) {
+          removeIds.push(existing.id);
+          remapToKeptId[existing.id] = p.id;
+          seenKeyToKept.set(key, p);
+        } else {
+          removeIds.push(p.id);
+          remapToKeptId[p.id] = existing.id;
+        }
+      }
+    });
+
+    return { duplicateCount: removeIds.length, removeIds, remapToKeptId };
+  })();
+
+  const handleCleanupDuplicatePlayers = () => {
+    if (duplicateRosterSummary.duplicateCount === 0) return;
+    const removeSet = new Set(duplicateRosterSummary.removeIds);
+    const remap = duplicateRosterSummary.remapToKeptId;
+
+    const cleanedRoster = sanitizeRosterForTeam(
+      roster.filter((p) => p && !removeSet.has(p.id)),
+      activeTeamId,
+      { stampTeamId: true }
+    );
+
+    const remapSlots = (ln) => {
+      if (!ln || typeof ln !== 'object') return ln;
+      const out = { ...ln };
+      Object.keys(out).forEach((k) => {
+        if (out[k] && remap[out[k]]) {
+          out[k] = remap[out[k]];
+        }
+      });
+      return sanitizeLineupForRoster(out, cleanedRoster);
+    };
+
+    const nextLineup = remapSlots(lineup);
+    const nextStarting = remapSlots(startingLineup);
+
+    loadedRosterTeamIdRef.current = activeTeamId;
+    setRoster(cleanedRoster);
+    setLineup(nextLineup);
+    setStartingLineup(nextStarting);
+    storageService.saveRoster(cleanedRoster);
+
+    if (syncChannelRef.current) {
+      try {
+        syncChannelRef.current.postMessage({
+          type: 'roster_updated',
+          teamId: activeTeamId,
+          action: 'delete_player',
+          roster: cleanedRoster,
+          deviceId: currentDeviceId
+        });
+      } catch {
+        // ignore
+      }
+    }
+
+    syncCloudImmediately({
+      roster: cleanedRoster,
+      authoritativeRoster: true,
+      deletedPlayerIds: duplicateRosterSummary.removeIds,
+      matchState: {
+        lineup: nextLineup,
+        startingLineup: nextStarting,
+        rotation,
+        phase,
+        liberoExchanges,
+        liberoServingRotation,
+        subHistory,
+        maxSubs,
+        enforcePositionLock
+      }
+    });
+
+    setSyncToast({
+      title: '✨ Duplicate Players Removed',
+      message: `Cleaned up ${duplicateRosterSummary.duplicateCount} duplicate player entry(s) on ${teamSettings?.teamName || 'this squad'}.`,
+      type: 'new_match'
+    });
   };
 
   const handleOpenAdd = () => {
@@ -3024,6 +3455,41 @@ export default function App() {
 
       {activeTab === 'roster' && (
         <>
+          {/* Conditional 1-Tap Duplicate Cleanup Banner if a squad has duplicate players */}
+          {duplicateRosterSummary.duplicateCount > 0 && (
+            <div
+              style={{
+                background: 'linear-gradient(135deg, rgba(245, 158, 11, 0.2), rgba(239, 68, 68, 0.18))',
+                border: '1.5px solid rgba(245, 158, 11, 0.55)',
+                borderRadius: '16px',
+                padding: '0.8rem 1rem',
+                marginBottom: '0.85rem',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.75rem',
+                flexWrap: 'wrap'
+              }}
+            >
+              <div style={{ fontSize: '0.84rem', color: '#fef3c7', fontWeight: 700 }}>
+                ⚠️ Found <strong>{duplicateRosterSummary.duplicateCount}</strong> duplicate player entry(s) with matching name &amp; jersey number on <strong>{teamSettings?.teamName || 'this squad'}</strong>.
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={handleCleanupDuplicatePlayers}
+                style={{
+                  background: 'linear-gradient(135deg, #f59e0b, #ea580c)',
+                  borderColor: '#f59e0b',
+                  fontWeight: 900,
+                  minHeight: '38px'
+                }}
+              >
+                Remove {duplicateRosterSummary.duplicateCount} Duplicate{duplicateRosterSummary.duplicateCount === 1 ? '' : 's'}
+              </button>
+            </div>
+          )}
+
           {/* Quick Action Banners: Start Game & Make a Lineup Studio */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '0.75rem', marginBottom: '1rem' }}>
             {/* Quick Start Game Banner */}
@@ -3554,9 +4020,11 @@ export default function App() {
         isOpen={isImportExportModalOpen}
         onClose={() => setIsImportExportModalOpen(false)}
         onRosterUpdated={(newRoster) => {
-          setRoster(newRoster);
-          storageService.saveRoster(newRoster);
-          syncCloudImmediately({ roster: newRoster });
+          const clean = sanitizeRosterForTeam(newRoster, activeTeamId, { stampTeamId: true });
+          loadedRosterTeamIdRef.current = activeTeamId;
+          setRoster(clean);
+          storageService.saveRoster(clean);
+          syncCloudImmediately({ roster: clean, authoritativeRoster: true });
         }}
       />
 

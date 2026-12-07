@@ -19,8 +19,10 @@ import VolleyballIcon from './icons/VolleyballIcon';
 import {
   autoAssign62Roles,
   buildFull62RotationPlan,
+  reconcileSmart62PlanWithRoster,
   formatPlayerTag
 } from '../services/smart62Engine';
+import { isPlayerPlayable } from '../services/volleyballRules';
 
 const MINI_COURT_ZONES = [
   { key: 'pos4', num: 4, label: 'LF', isFront: true },
@@ -48,10 +50,14 @@ export default function Smart62LineupModal({
   const [showRoleEditor, setShowRoleEditor] = useState(false);
   const [copiedSheet, setCopiedSheet] = useState(false);
 
+  const playableRoster = useMemo(() => (roster || []).filter(isPlayerPlayable), [roster]);
+  const unavailableRoster = useMemo(() => (roster || []).filter((p) => !isPlayerPlayable(p)), [roster]);
+
   useEffect(() => {
     if (!isOpen) return;
     if (activePlan?.config) {
-      setConfig(activePlan.config);
+      const reconciled = reconcileSmart62PlanWithRoster(activePlan, roster);
+      setConfig(reconciled?.updatedPlan?.config || activePlan.config);
     } else {
       setConfig(autoAssign62Roles(roster, { serveState: currentPhase }));
     }
@@ -59,7 +65,7 @@ export default function Smart62LineupModal({
   }, [isOpen, activePlan, roster, currentPhase]);
 
   const plan = useMemo(() => buildFull62RotationPlan(roster, config), [roster, config]);
-  const getPlayer = (id) => roster.find((p) => p.id === id) || null;
+  const getPlayer = (id) => playableRoster.find((p) => p.id === id) || null;
 
   if (!isOpen) return null;
 
@@ -440,6 +446,33 @@ export default function Smart62LineupModal({
 
         {/* Scrollable Body */}
         <div style={{ padding: '1rem 1.25rem', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          {/* Excluded Injured / Non-Active Players Banner */}
+          {unavailableRoster.length > 0 && (
+            <div
+              style={{
+                background: 'rgba(239, 68, 68, 0.12)',
+                border: '1px solid rgba(239, 68, 68, 0.35)',
+                borderRadius: '10px',
+                padding: '0.55rem 0.8rem',
+                fontSize: '0.76rem',
+                color: '#fecaca',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.5rem',
+                flexWrap: 'wrap'
+              }}
+            >
+              <span>
+                <strong style={{ color: '#f87171' }}>Excluded ({unavailableRoster.length} Unavailable):</strong>{' '}
+                {unavailableRoster.map((p) => `#${p.number} ${p.name} (${p.status || 'Not Active'})`).join(', ')}
+              </span>
+              <span style={{ fontSize: '0.7rem', color: '#fca5a5', fontWeight: 700 }}>
+                6-2 lineup auto-adjusted with Active players only
+              </span>
+            </div>
+          )}
+
           {/* Fast-Pace Controls Strip */}
           <div
             style={{
@@ -672,7 +705,7 @@ export default function Smart62LineupModal({
                         }}
                       >
                         <option value="">— None —</option>
-                        {roster.map((p) => (
+                        {playableRoster.map((p) => (
                           <option key={p.id} value={p.id}>
                             #{p.number} {p.name} ({p.position})
                           </option>

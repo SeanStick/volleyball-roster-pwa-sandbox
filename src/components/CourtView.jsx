@@ -40,7 +40,8 @@ import {
   checkLiberoReentryOpportunity,
   validate62Formation,
   deriveLineupForRotation,
-  detect62SubstitutionOpportunities
+  detect62SubstitutionOpportunities,
+  isPlayerPlayable
 } from '../services/volleyballRules';
 import { storageService } from '../services/storageService';
 import { notificationService } from '../services/notificationService';
@@ -185,7 +186,8 @@ export default function CourtView({
   const getPlayer = (id) => roster.find(p => p.id === id);
 
   const assignedPlayerIds = Object.values(lineup).filter(Boolean);
-  const benchPlayers = roster.filter(p => !assignedPlayerIds.includes(p.id));
+  const benchPlayers = roster.filter(p => !assignedPlayerIds.includes(p.id) && isPlayerPlayable(p));
+  const unavailableBenchPlayers = roster.filter(p => !assignedPlayerIds.includes(p.id) && !isPlayerPlayable(p));
 
   // Regular subs count (excluding Libero free exchanges)
   const regularSubsUsed = subHistory.filter(s => !s.isLiberoExchange).length;
@@ -1651,7 +1653,7 @@ export default function CourtView({
 
         {benchPlayers.length === 0 ? (
           <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
-            All roster players are currently assigned to the court. Add more players in the Roster tab.
+            All active players are currently assigned to the court. Add or activate players in the Roster tab.
           </p>
         ) : (
           <div className="bench-player-chips">
@@ -1672,6 +1674,39 @@ export default function CourtView({
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {unavailableBenchPlayers.length > 0 && (
+          <div
+            style={{
+              marginTop: '0.65rem',
+              paddingTop: '0.55rem',
+              borderTop: '1px solid rgba(255, 255, 255, 0.08)',
+              fontSize: '0.75rem',
+              color: '#fca5a5',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.45rem',
+              flexWrap: 'wrap'
+            }}
+          >
+            <strong style={{ color: '#f87171' }}>Out / Not Active ({unavailableBenchPlayers.length}):</strong>
+            {unavailableBenchPlayers.map((p) => (
+              <span
+                key={p.id}
+                style={{
+                  background: 'rgba(239, 68, 68, 0.12)',
+                  border: '1px solid rgba(239, 68, 68, 0.3)',
+                  borderRadius: '999px',
+                  padding: '2px 8px',
+                  fontSize: '0.7rem',
+                  color: '#fecaca'
+                }}
+              >
+                #{p.number} {p.name} ({p.status || 'Not Active'})
+              </span>
+            ))}
           </div>
         )}
       </div>

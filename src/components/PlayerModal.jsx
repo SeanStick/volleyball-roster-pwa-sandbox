@@ -261,8 +261,10 @@ export default function PlayerModal({ isOpen, onClose, onSave, playerToEdit, tea
                   onChange={(e) => setFormData({ ...formData, status: e.target.value })}
                 >
                   <option value="Active">Active</option>
-                  <option value="Bench">Bench</option>
                   <option value="Injured">Injured</option>
+                  <option value="Inactive">Inactive</option>
+                  <option value="Absent">Absent</option>
+                  <option value="Bench">Bench</option>
                   <option value="Reserve">Reserve</option>
                 </select>
               </div>

@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import VolleyballIcon from './icons/VolleyballIcon';
 import confetti from 'canvas-confetti';
-import { generate62LineupForServeState, ZONE_LABELS } from '../services/volleyballRules';
+import { generate62LineupForServeState, ZONE_LABELS, isPlayerPlayable } from '../services/volleyballRules';
 
 export default function AutoFillLineupModal({
   isOpen,
@@ -19,13 +19,16 @@ export default function AutoFillLineupModal({
   onApplyLineup,
   currentPhase = 'serve'
 }) {
+  const playableRoster = roster.filter(isPlayerPlayable);
+  const unavailableRoster = roster.filter(p => !isPlayerPlayable(p));
   const [serveState, setServeState] = useState(currentPhase === 'receive' ? 'receive' : 'serve');
-  const defaultFirstServer = roster.find(p => p.isFirstServer)?.id || roster.find(p => p.position === 'Setter')?.id || roster[0]?.id || '';
+  const defaultFirstServer = playableRoster.find(p => p.isFirstServer)?.id || playableRoster.find(p => p.position === 'Setter')?.id || playableRoster[0]?.id || '';
   const [selectedServerId, setSelectedServerId] = useState(defaultFirstServer);
 
   useEffect(() => {
     if (isOpen) {
-      const server = roster.find(p => p.isFirstServer)?.id || roster.find(p => p.position === 'Setter')?.id || roster[0]?.id || '';
+      const activeList = roster.filter(isPlayerPlayable);
+      const server = activeList.find(p => p.isFirstServer)?.id || activeList.find(p => p.position === 'Setter')?.id || activeList[0]?.id || '';
       setSelectedServerId(server);
     }
   }, [isOpen, roster]);
@@ -162,12 +165,17 @@ export default function AutoFillLineupModal({
               onChange={(e) => setSelectedServerId(e.target.value)}
               style={{ background: '#1e293b', color: '#f8fafc', padding: '0.6rem 0.8rem', borderRadius: '6px' }}
             >
-              {roster.map(p => (
+              {playableRoster.map(p => (
                 <option key={p.id} value={p.id}>
                   #{p.number} {p.name} ({p.position}) {p.isFirstServer ? '★ (1st Server)' : ''}
                 </option>
               ))}
             </select>
+            {unavailableRoster.length > 0 && (
+              <div style={{ fontSize: '0.72rem', color: '#fca5a5', marginTop: '0.35rem' }}>
+                Excluded ({unavailableRoster.length} injured / not active): {unavailableRoster.map(p => `#${p.number} ${p.name}`).join(', ')}
+              </div>
+            )}
           </div>
 
           {/* Volleyball Rule Clarification Box */}

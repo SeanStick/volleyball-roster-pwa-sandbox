@@ -22,15 +22,14 @@ import {
   ZONE_LABELS,
   ROTATION_MAPPING,
   FRONT_ROW_ZONES,
-  BACK_ROW_ZONES
+  BACK_ROW_ZONES,
+  isPlayerPlayable
 } from './volleyballRules.js';
 
 const ALL_ZONES = ['pos1', 'pos2', 'pos3', 'pos4', 'pos5', 'pos6'];
 
 function isPlayerAvailable(p) {
-  if (!p) return false;
-  const st = (p.status || '').toLowerCase();
-  return st !== 'injured' && st !== 'absent' && st !== 'out';
+  return isPlayerPlayable(p);
 }
 
 function posLower(p) {
@@ -60,8 +59,8 @@ export function formatPlayerTag(p) {
  * Intelligently auto-assigns a squad's roster into official 6-2 roles.
  */
 export function autoAssign62Roles(roster = [], options = {}) {
-  const available = (roster || []).filter(isPlayerAvailable);
-  const pool = available.length >= 6 ? available : (roster || []);
+  // Strictly exclude injured and non-active players — they cannot play
+  const pool = (roster || []).filter(isPlayerAvailable);
   const used = new Set();
 
   const pick = (predicate) => {
@@ -334,8 +333,28 @@ function describeZoneSub(zoneKey, outPlayer, inPlayer, config, isLiberoExchange)
  * written substitution call-outs, and per-zone visual badges.
  */
 export function buildFull62RotationPlan(roster = [], rawConfig = null) {
-  const config = rawConfig || autoAssign62Roles(roster);
-  const getPlayer = (id) => (roster || []).find((p) => p.id === id) || null;
+  const playableRoster = (roster || []).filter(isPlayerAvailable);
+  const playableIds = new Set(playableRoster.map((p) => p.id));
+
+  let config;
+  if (!rawConfig) {
+    config = autoAssign62Roles(playableRoster);
+  } else {
+    // Strip any injured or non-active player IDs from roles before building R1–R6
+    const cleanRoles = {};
+    Object.entries(rawConfig.roles || {}).forEach(([roleKey, pid]) => {
+      cleanRoles[roleKey] = pid && playableIds.has(pid) ? pid : null;
+    });
+    config = {
+      ...rawConfig,
+      roles: cleanRoles,
+      useDoubleSub: Boolean(rawConfig.useDoubleSub && cleanRoles.rsForS1 && cleanRoles.rsForS2),
+      useLibero: Boolean(rawConfig.useLibero && cleanRoles.libero && (cleanRoles.mb1 || cleanRoles.mb2)),
+      useDSSub: Boolean(rawConfig.useDSSub && cleanRoles.ds && rawConfig.dsTarget && rawConfig.dsTarget !== 'none')
+    };
+  }
+
+  const getPlayer = (id) => playableRoster.find((p) => p.id === id) || null;
 
   // Base R1 opposite-pair slot geometry:
   // If Serving 1st: S1 starts in Zone 1 (serves opening ball)
@@ -557,12 +576,24 @@ export function computeSmart62Transition({
   const step = getSmart62RotationStep(plan, targetRotation, roster);
   if (!step) return null;
 
-  // Verify every player in the target lineup still exists on the roster
-  const validIds = new Set((roster || []).map((p) => p.id));
+  // Verify every player in the target lineup still exists AND is Active (playable)
+  const validIds = new Set((roster || []).filter(isPlayerAvailable).map((p) => p.id));
   const targetLineup = { ...step.lineup };
   const hasMissing = ALL_ZONES.some((zk) => targetLineup[zk] && !validIds.has(targetLineup[zk]));
   if (hasMissing) {
-    // Plan is stale for this roster; fall back gracefully
+    // Plan is stale or contains an injured/inactive player; rebuild cleanly on the fly!
+    const reconciled = reconcileSmart62PlanWithRoster(plan, roster);
+    if (reconciled?.updatedPlan) {
+      return computeSmart62Transition({
+        plan: reconciled.updatedPlan,
+        targetRotation,
+        currentLineup,
+        roster,
+        subHistory,
+        maxSubs,
+        matchStats
+      });
+    }
     return null;
   }
 
@@ -624,3 +655,205 @@ export function computeSmart62Transition({
     nextStep
   };
 }
+
+/**
+ * Reconciles an active Smart 6-2 Plan whenever the roster changes (e.g. a player is marked
+ * Injured, Inactive, Absent, etc.). Automatically removes any non-active player, fills their
+ * role with the best available Active player (or cleanly disables optional double-sub/Libero/DS
+ * if no active replacement exists), and rebuilds all 6 rotations (R1–R6).
+ */
+export function reconcileSmart62PlanWithRoster(plan, roster = []) {
+  if (!plan || !plan.enabled || !plan.config) {
+    return { changed: false, removedPlayers: [], updatedPlan: plan };
+  }
+
+  const playable = (roster || []).filter(isPlayerAvailable);
+  const playableIds = new Set(playable.map((p) => p.id));
+  const prevRoles = plan.config.roles || {};
+
+  const removedPlayers = [];
+  const usedIds = new Set();
+  const nextRoles = { ...prevRoles };
+
+  // 1. Keep every currently assigned player who is STILL Active (playable)
+  Object.entries(prevRoles).forEach(([roleKey, pid]) => {
+    if (!pid) return;
+    if (playableIds.has(pid)) {
+      usedIds.add(pid);
+    } else {
+      const p = (roster || []).find((x) => x.id === pid);
+      if (p) removedPlayers.push(p);
+      nextRoles[roleKey] = null;
+    }
+  });
+
+  if (removedPlayers.length === 0) {
+    return { changed: false, removedPlayers: [], updatedPlan: plan };
+  }
+
+  // Helper to pick best unused active player matching preferred position
+  const pickReplacement = (preferredPositions = [], allowLibero = false) => {
+    const candidates = playable.filter((p) => {
+      if (usedIds.has(p.id)) return false;
+      if (!allowLibero && isLiberoPlayer(p)) return false;
+      return true;
+    });
+    if (candidates.length === 0) return null;
+
+    const matchPos = (p, list) =>
+      list.some((kw) => posLower(p).includes(kw) || secPosLower(p).includes(kw));
+
+    const best =
+      candidates.find((p) => p.isStarter && matchPos(p, preferredPositions)) ||
+      candidates.find((p) => matchPos(p, preferredPositions)) ||
+      candidates.find((p) => p.isStarter) ||
+      candidates[0];
+
+    if (best) usedIds.add(best.id);
+    return best || null;
+  };
+
+  // 2. Refill core 6-2 slots first (S1, S2, OH1, OH2, MB1, MB2)
+  const coreRolePrefs = [
+    ['s1', ['setter']],
+    ['s2', ['setter', 'opposite', 'right side']],
+    ['oh1', ['outside']],
+    ['oh2', ['outside']],
+    ['mb1', ['middle']],
+    ['mb2', ['middle']]
+  ];
+  for (const [rk, prefs] of coreRolePrefs) {
+    if (!nextRoles[rk]) {
+      const rep = pickReplacement(prefs, false);
+      if (rep) nextRoles[rk] = rep.id;
+    }
+  }
+
+  // 3. Refill optional Libero if enabled
+  let nextUseLibero = Boolean(plan.config.useLibero);
+  if (nextUseLibero && !nextRoles.libero) {
+    const repLib = playable.find((p) => !usedIds.has(p.id) && isLiberoPlayer(p));
+    if (repLib) {
+      usedIds.add(repLib.id);
+      nextRoles.libero = repLib.id;
+    } else {
+      nextUseLibero = false;
+    }
+  }
+
+  // 4. Refill optional RS double-sub slots if enabled
+  let nextUseDoubleSub = Boolean(plan.config.useDoubleSub);
+  if (nextUseDoubleSub) {
+    if (!nextRoles.rsForS2) {
+      const rep = pickReplacement(['opposite', 'right side', 'outside'], false);
+      if (rep) nextRoles.rsForS2 = rep.id;
+    }
+    if (!nextRoles.rsForS1) {
+      const rep = pickReplacement(['opposite', 'right side', 'outside'], false);
+      if (rep) nextRoles.rsForS1 = rep.id;
+    }
+    if (!nextRoles.rsForS1 || !nextRoles.rsForS2) {
+      nextUseDoubleSub = false;
+    }
+  }
+
+  // 5. Refill optional DS slot if enabled
+  let nextUseDSSub = Boolean(plan.config.useDSSub);
+  if (nextUseDSSub && !nextRoles.ds) {
+    const repDS = playable.find(
+      (p) => !usedIds.has(p.id) && !isLiberoPlayer(p) && (posLower(p).includes('defensive') || secPosLower(p).includes('defensive'))
+    );
+    if (repDS) {
+      usedIds.add(repDS.id);
+      nextRoles.ds = repDS.id;
+    } else {
+      nextUseDSSub = false;
+    }
+  }
+
+  const nextConfig = {
+    ...plan.config,
+    useDoubleSub: nextUseDoubleSub,
+    useLibero: nextUseLibero,
+    liberoServesFor: nextUseLibero ? plan.config.liberoServesFor : 'none',
+    useDSSub: nextUseDSSub,
+    dsTarget: nextUseDSSub ? plan.config.dsTarget : 'none',
+    roles: nextRoles
+  };
+
+  const updatedPlan = buildFull62RotationPlan(playable, nextConfig);
+  return { changed: true, removedPlayers, updatedPlan };
+}
+
+/**
+ * Removes any injured or non-active players from a standard court lineup (pos1..pos6)
+ * and replaces them with the best available Active bench player (respecting Libero front-row rules).
+ */
+export function reconcileLineupWithPlayableRoster(lineup = {}, roster = [], liberoExchanges = {}) {
+  if (!lineup || typeof lineup !== 'object') {
+    return { changed: false, removedPlayers: [], nextLineup: lineup, nextLiberoExchanges: liberoExchanges };
+  }
+
+  const playable = (roster || []).filter(isPlayerAvailable);
+  const playableIds = new Set(playable.map((p) => p.id));
+  const nextLineup = { ...lineup };
+  const nextExchanges = { ...(liberoExchanges || {}) };
+  const removedPlayers = [];
+
+  // Clean liberoExchanges of any unavailable libero or replaced player
+  Object.entries(nextExchanges).forEach(([libId, repId]) => {
+    if (!playableIds.has(libId) || (repId && !playableIds.has(repId))) {
+      delete nextExchanges[libId];
+    }
+  });
+
+  const onCourtPlayable = new Set();
+  ALL_ZONES.forEach((zk) => {
+    const pid = nextLineup[zk];
+    if (pid && playableIds.has(pid)) {
+      onCourtPlayable.add(pid);
+    }
+  });
+
+  let changed = false;
+  ALL_ZONES.forEach((zk) => {
+    const pid = nextLineup[zk];
+    if (!pid || playableIds.has(pid)) return;
+
+    changed = true;
+    const removed = (roster || []).find((p) => p.id === pid);
+    if (removed) removedPlayers.push(removed);
+
+    const isFront = FRONT_ROW_ZONES.includes(zk);
+    const benchCandidates = playable.filter((p) => {
+      if (onCourtPlayable.has(p.id)) return false;
+      if (isFront && isLiberoPlayer(p)) return false;
+      return true;
+    });
+
+    // Prefer same position as removed player, then starter, then any active bench player
+    const samePos = removed?.position
+      ? benchCandidates.find((p) => p.position === removed.position)
+      : null;
+    const replacement =
+      samePos ||
+      benchCandidates.find((p) => p.isStarter) ||
+      benchCandidates[0] ||
+      null;
+
+    if (replacement) {
+      nextLineup[zk] = replacement.id;
+      onCourtPlayable.add(replacement.id);
+    } else {
+      nextLineup[zk] = null;
+    }
+  });
+
+  return {
+    changed,
+    removedPlayers,
+    nextLineup,
+    nextLiberoExchanges: nextExchanges
+  };
+}
+

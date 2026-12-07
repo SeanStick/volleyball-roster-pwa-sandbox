@@ -67,8 +67,13 @@ import { normalizePracticePlanItems, decodePracticePlanShareToken } from './serv
 import { notificationService } from './services/notificationService';
 import { soundEffectsService } from './services/soundEffectsService';
 import { firebaseService } from './services/firebaseService';
-import { rotateLineupClockwise, checkLineupFrontRowLiberoViolation, ZONE_LABELS } from './services/volleyballRules';
-import { computeSmart62Transition } from './services/smart62Engine';
+import { rotateLineupClockwise, checkLineupFrontRowLiberoViolation, ZONE_LABELS, isPlayerPlayable } from './services/volleyballRules';
+import {
+  computeSmart62Transition,
+  reconcileSmart62PlanWithRoster,
+  reconcileLineupWithPlayableRoster,
+  getSmart62RotationStep
+} from './services/smart62Engine';
 import './styles/court.css';
 import './styles/formations.css';
 import './styles/stats.css';
@@ -159,22 +164,23 @@ export default function App() {
 
   // Lifted Match State (shared between Court Lineup and 6-2 Formations Board)
   const getDefaultLineup = (rosterPool) => {
-    if (!Array.isArray(rosterPool) || rosterPool.length === 0) {
+    const activePool = Array.isArray(rosterPool) ? rosterPool.filter(isPlayerPlayable) : [];
+    if (activePool.length === 0) {
       return { pos1: null, pos2: null, pos3: null, pos4: null, pos5: null, pos6: null };
     }
-    const setters = rosterPool.filter(p => p.position === 'Setter');
-    const outsides = rosterPool.filter(p => p.position === 'Outside Hitter');
-    const middles = rosterPool.filter(p => p.position === 'Middle Blocker');
-    const opposites = rosterPool.filter(p => p.position === 'Opposite Hitter' || p.position === 'Right Side');
-    const liberos = rosterPool.filter(p => p.position === 'Libero' || p.isLibero);
-    const starters = rosterPool.filter(p => p.isStarter);
+    const setters = activePool.filter(p => p.position === 'Setter');
+    const outsides = activePool.filter(p => p.position === 'Outside Hitter');
+    const middles = activePool.filter(p => p.position === 'Middle Blocker');
+    const opposites = activePool.filter(p => p.position === 'Opposite Hitter' || p.position === 'Right Side');
+    const liberos = activePool.filter(p => p.position === 'Libero' || p.isLibero);
+    const starters = activePool.filter(p => p.isStarter);
 
-    const pos1 = setters[0]?.id || starters[0]?.id || rosterPool[0]?.id || null;
-    const pos2 = outsides[0]?.id || starters[1]?.id || rosterPool[1]?.id || null;
-    const pos3 = middles[0]?.id || starters[2]?.id || rosterPool[2]?.id || null;
-    const pos4 = setters[1]?.id || opposites[0]?.id || starters[3]?.id || rosterPool[3]?.id || null;
-    const pos5 = outsides[1]?.id || starters[4]?.id || rosterPool[4]?.id || null;
-    const pos6 = liberos[0]?.id || middles[1]?.id || starters[5]?.id || rosterPool[5]?.id || null;
+    const pos1 = setters[0]?.id || starters[0]?.id || activePool[0]?.id || null;
+    const pos2 = outsides[0]?.id || starters[1]?.id || activePool[1]?.id || null;
+    const pos3 = middles[0]?.id || starters[2]?.id || activePool[2]?.id || null;
+    const pos4 = setters[1]?.id || opposites[0]?.id || starters[3]?.id || activePool[3]?.id || null;
+    const pos5 = outsides[1]?.id || starters[4]?.id || activePool[4]?.id || null;
+    const pos6 = liberos[0]?.id || middles[1]?.id || starters[5]?.id || activePool[5]?.id || null;
 
     return { pos1, pos2, pos3, pos4, pos5, pos6 };
   };
@@ -2987,6 +2993,78 @@ export default function App() {
     });
   };
 
+  // Auto-adjust active 6-2 Smart Plan and live court lineup whenever any player becomes Injured or Not Active
+  const autoAdjust62ForUnavailablePlayers = (nextRoster) => {
+    let nextLineupVal = lineup;
+    let nextStartingVal = startingLineup;
+    let nextExchangesVal = liberoExchanges;
+    let nextLibServeVal = liberoServingRotation;
+    let nextSmartPlanVal = smart62Plan;
+    let adjusted = false;
+    let removedList = [];
+
+    if (smart62Plan?.enabled) {
+      const recPlan = reconcileSmart62PlanWithRoster(smart62Plan, nextRoster);
+      if (recPlan.changed && recPlan.updatedPlan) {
+        adjusted = true;
+        removedList = recPlan.removedPlayers;
+        nextSmartPlanVal = recPlan.updatedPlan;
+        const activeStep = getSmart62RotationStep(recPlan.updatedPlan, rotation, nextRoster);
+        nextLineupVal = activeStep?.lineup || recPlan.updatedPlan.startingLineup;
+        nextStartingVal = recPlan.updatedPlan.startingLineup;
+        nextExchangesVal = activeStep?.liberoExchanges || {};
+        nextLibServeVal = recPlan.updatedPlan.liberoServingRotation ?? null;
+      }
+    }
+
+    if (!adjusted) {
+      const recCourt = reconcileLineupWithPlayableRoster(lineup, nextRoster, liberoExchanges);
+      const recStart = reconcileLineupWithPlayableRoster(startingLineup, nextRoster, liberoExchanges);
+      if (recCourt.changed || recStart.changed) {
+        adjusted = true;
+        removedList = recCourt.removedPlayers.length > 0 ? recCourt.removedPlayers : recStart.removedPlayers;
+        nextLineupVal = recCourt.nextLineup;
+        nextStartingVal = recStart.nextLineup;
+        nextExchangesVal = recCourt.nextLiberoExchanges;
+      }
+    }
+
+    if (!adjusted) return null;
+
+    setLineup(nextLineupVal);
+    setStartingLineup(nextStartingVal);
+    setLiberoExchanges(nextExchangesVal);
+    setLiberoServingRotation(nextLibServeVal);
+    setSmart62Plan(nextSmartPlanVal);
+
+    const updatedMatchState = {
+      lineup: nextLineupVal,
+      startingLineup: nextStartingVal,
+      rotation,
+      phase,
+      liberoExchanges: nextExchangesVal,
+      liberoServingRotation: nextLibServeVal,
+      subHistory,
+      maxSubs,
+      enforcePositionLock,
+      smart62Plan: nextSmartPlanVal
+    };
+    storageService.saveMatchState(updatedMatchState);
+
+    const namesText = removedList
+      .map((p) => `#${p.number} ${p.name} (${p.status || 'Not Active'})`)
+      .join(', ');
+    setSyncToast({
+      type: 'court_change',
+      title: '6-2 Lineup Auto-Adjusted',
+      message: namesText
+        ? `Removed ${namesText} from the 6-2 lineup and filled with available active players.`
+        : 'Adjusted 6-2 lineup to exclude unavailable players.'
+    });
+
+    return updatedMatchState;
+  };
+
   const handleUpdateRosterPlayerStatus = (playerId, updates) => {
     let targetPlayer = null;
     const currentRoster = sanitizeRosterForTeam(roster, activeTeamId, { stampTeamId: true });
@@ -3000,6 +3078,8 @@ export default function App() {
     loadedRosterTeamIdRef.current = activeTeamId;
     setRoster(updatedRoster);
     storageService.saveRoster(updatedRoster);
+
+    const adjustedMatchState = autoAdjust62ForUnavailablePlayers(updatedRoster);
 
     if (syncChannelRef.current && targetPlayer) {
       try {
@@ -3021,7 +3101,8 @@ export default function App() {
     }
 
     syncCloudImmediately({
-      roster: updatedRoster
+      roster: updatedRoster,
+      ...(adjustedMatchState ? { matchState: adjustedMatchState } : {})
     });
   };
 
@@ -3077,6 +3158,9 @@ export default function App() {
     setRoster(nextRoster);
     storageService.saveRoster(nextRoster);
 
+    // 1b. If player was marked Injured or Not Active, immediately adjust 6-2 lineup & auto-sub plan
+    const adjustedMatchState = autoAdjust62ForUnavailablePlayers(nextRoster);
+
     if (!playerToEdit) {
       confetti({ particleCount: 35, spread: 50, origin: { y: 0.6 } });
     }
@@ -3107,7 +3191,10 @@ export default function App() {
     }
 
     // 4. Synchronize full bundle immediately
-    syncCloudImmediately({ roster: nextRoster });
+    syncCloudImmediately({
+      roster: nextRoster,
+      ...(adjustedMatchState ? { matchState: adjustedMatchState } : {})
+    });
   };
 
   const handleDeletePlayer = (id) => {

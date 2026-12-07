@@ -20,6 +20,16 @@
 export const FRONT_ROW_ZONES = ['pos4', 'pos3', 'pos2'];
 export const BACK_ROW_ZONES = ['pos5', 'pos6', 'pos1'];
 
+/**
+ * Returns true ONLY if the player is eligible/available to play.
+ * Players marked Injured, Inactive, Absent, Out, Reserve, or Bench are excluded.
+ */
+export function isPlayerPlayable(player) {
+  if (!player) return false;
+  const st = (player.status || 'Active').trim().toLowerCase();
+  return st === 'active';
+}
+
 export const ZONE_LABELS = {
   pos1: { num: 1, name: 'Right Back (Server)', isFront: false, isServer: true },
   pos2: { num: 2, name: 'Right Front', isFront: true, isServer: false },
@@ -151,8 +161,8 @@ export function checkLiberoServingEligibility(libero, rotationNumber, designated
  * @returns {Object} { canReenter: boolean, libero: Player|null, candidatePlayer: Player|null, targetZone: string|null }
  */
 export function checkLiberoReentryOpportunity(currentLineup, roster, liberoExchanges = {}) {
-  // Find team libero
-  const libero = roster.find(p => p.position === 'Libero' || p.isLibero);
+  // Find active team libero
+  const libero = roster.find(p => isPlayerPlayable(p) && (p.position === 'Libero' || p.isLibero));
   if (!libero) return { canReenter: false, libero: null, candidatePlayer: null, targetZone: null };
 
   // If Libero is already on the court, no re-entry needed
@@ -189,6 +199,15 @@ export function checkSubstitutionLegality(player, zoneKey, currentLineup, subHis
   const { maxSubs = 12, enforcePositionLock = false } = options;
   const isFrontRow = FRONT_ROW_ZONES.includes(zoneKey);
   const isLibero = player.position === 'Libero' || player.isLibero;
+
+  // RULE 0: Injured or non-active players cannot enter the court
+  if (!isPlayerPlayable(player)) {
+    return {
+      isLegal: false,
+      reason: `Unavailable: ${player.name} is marked ${player.status || 'Not Active'} and cannot play.`,
+      isLiberoExchange: false
+    };
+  }
 
   // RULE 1: Libero cannot enter Front Row
   if (isLibero && isFrontRow) {
@@ -403,15 +422,15 @@ export function validate62Formation(lineup = {}, roster = []) {
     }
   });
 
-  // 3. Check for Unavailable / Injured players in lineup
+  // 3. Check for Unavailable / Injured / Non-Active players in lineup
   Object.entries(players).forEach(([zk, p]) => {
-    if (p && (p.status === 'Injured' || p.status === 'Absent' || p.status === 'Out')) {
+    if (p && !isPlayerPlayable(p)) {
       issues.push({
         type: 'player_unavailable',
-        severity: 'warning',
+        severity: 'error',
         zoneKey: zk,
         playerId: p.id,
-        message: `${p.name} in ${ZONE_LABELS[zk]?.name} is currently marked as ${p.status}.`
+        message: `${p.name} in ${ZONE_LABELS[zk]?.name} is currently marked as ${p.status} and cannot play.`
       });
     }
   });
@@ -481,34 +500,40 @@ export function validate62Formation(lineup = {}, roster = []) {
     }
   }
 
-  // Generate 1-Tap Auto-Correct 6-2 Lineup
-  const allOnCourt = [players.pos1, players.pos2, players.pos3, players.pos4, players.pos5, players.pos6].filter(Boolean);
-  
-  const settersAndRS = allOnCourt.filter(p => p.position === 'Setter' || p.position === 'Opposite Hitter' || p.position === 'Right Side');
-  const s1 = settersAndRS[0] || allOnCourt[0];
-  const s2 = settersAndRS[1] || allOnCourt.find(p => p.id !== s1?.id);
-  
-  const rest = allOnCourt.filter(p => p.id !== s1?.id && p.id !== s2?.id);
-  const activeOHs = rest.filter(p => p.position === 'Outside Hitter');
-  const activeMBs = rest.filter(p => p.position === 'Middle Blocker');
-  const activeLibs = rest.filter(p => p.position === 'Libero' || p.isLibero || p.position === 'Defensive Specialist');
+  // Generate 1-Tap Auto-Correct 6-2 Lineup strictly from Active (playable) players
+  const hasUnavailableOnCourt = Object.values(players).some((p) => p && !isPlayerPlayable(p));
+  let autoCorrectLineup;
+  if (hasUnavailableOnCourt) {
+    autoCorrectLineup = generate62LineupForServeState(roster, 'serve');
+  } else {
+    const allOnCourt = [players.pos1, players.pos2, players.pos3, players.pos4, players.pos5, players.pos6].filter(Boolean);
+    
+    const settersAndRS = allOnCourt.filter(p => p.position === 'Setter' || p.position === 'Opposite Hitter' || p.position === 'Right Side');
+    const s1 = settersAndRS[0] || allOnCourt[0];
+    const s2 = settersAndRS[1] || allOnCourt.find(p => p.id !== s1?.id);
+    
+    const rest = allOnCourt.filter(p => p.id !== s1?.id && p.id !== s2?.id);
+    const activeOHs = rest.filter(p => p.position === 'Outside Hitter');
+    const activeMBs = rest.filter(p => p.position === 'Middle Blocker');
+    const activeLibs = rest.filter(p => p.position === 'Libero' || p.isLibero || p.position === 'Defensive Specialist');
 
-  const poolOH = [...activeOHs, ...rest.filter(p => !activeOHs.includes(p) && !activeMBs.includes(p) && !activeLibs.includes(p))];
-  const poolMB = [...activeMBs, ...activeLibs, ...rest.filter(p => !poolOH.includes(p))];
+    const poolOH = [...activeOHs, ...rest.filter(p => !activeOHs.includes(p) && !activeMBs.includes(p) && !activeLibs.includes(p))];
+    const poolMB = [...activeMBs, ...activeLibs, ...rest.filter(p => !poolOH.includes(p))];
 
-  const oh1 = poolOH[0] || rest[0] || null;
-  const oh2 = poolOH[1] || rest[1] || null;
-  const mb1 = poolMB[0] || rest[2] || null;
-  const mb2 = poolMB[1] || rest[3] || null;
+    const oh1 = poolOH[0] || rest[0] || null;
+    const oh2 = poolOH[1] || rest[1] || null;
+    const mb1 = poolMB[0] || rest[2] || null;
+    const mb2 = poolMB[1] || rest[3] || null;
 
-  const autoCorrectLineup = {
-    pos1: s1?.id || null,  // Setter 1 (Zone 1)
-    pos2: oh1?.id || null, // OH1 (Zone 2)
-    pos3: mb1?.id || null, // MB1 (Zone 3)
-    pos4: s2?.id || null,  // Setter 2 / Right Side (Zone 4 - opposite S1)
-    pos5: oh2?.id || null, // OH2 (Zone 5 - opposite OH1)
-    pos6: mb2?.id || null  // MB2 / Libero (Zone 6 - opposite MB1)
-  };
+    autoCorrectLineup = {
+      pos1: s1?.id || null,  // Setter 1 (Zone 1)
+      pos2: oh1?.id || null, // OH1 (Zone 2)
+      pos3: mb1?.id || null, // MB1 (Zone 3)
+      pos4: s2?.id || null,  // Setter 2 / Right Side (Zone 4 - opposite S1)
+      pos5: oh2?.id || null, // OH2 (Zone 5 - opposite OH1)
+      pos6: mb2?.id || null  // MB2 / Libero (Zone 6 - opposite MB1)
+    };
+  }
 
   return {
     isValid62: issues.length === 0,
@@ -555,6 +580,13 @@ export function generate62LineupForServeState(rosterPool = [], serveState = 'ser
   if (!Array.isArray(rosterPool) || rosterPool.length === 0) {
     return { pos1: null, pos2: null, pos3: null, pos4: null, pos5: null, pos6: null };
   }
+
+  // Strictly exclude injured and non-active players
+  const activePool = rosterPool.filter(isPlayerPlayable);
+  if (activePool.length === 0) {
+    return { pos1: null, pos2: null, pos3: null, pos4: null, pos5: null, pos6: null };
+  }
+  rosterPool = activePool;
 
   const setters = rosterPool.filter(p => p.position === 'Setter');
   const outsides = rosterPool.filter(p => p.position === 'Outside Hitter');
@@ -686,7 +718,7 @@ export function detect62SubstitutionOpportunities(
 
   const recommendations = [];
   const assignedIds = Object.values(currentLineup).filter(Boolean);
-  const benchPlayers = roster.filter(p => !assignedIds.includes(p.id) && p.status !== 'Injured');
+  const benchPlayers = roster.filter(p => !assignedIds.includes(p.id) && isPlayerPlayable(p));
 
   const getPlayer = (id) => roster.find(p => p.id === id);
 

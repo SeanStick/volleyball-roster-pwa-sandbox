@@ -40,8 +40,6 @@ export default function OfficialLineupCardModal({
   teamName = 'Our Team',
   onApplyLineup = null
 }) {
-  if (!isOpen) return null;
-
   // Active Lineup Mode: 'starting' (Official Pre-Match Submission) vs 'current' (Floor Check)
   const [cardMode, setCardMode] = useState('starting');
 
@@ -103,6 +101,7 @@ export default function OfficialLineupCardModal({
 
   // Handle escape key
   useEffect(() => {
+    if (!isOpen) return;
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
         if (editingZone) {
@@ -114,10 +113,7 @@ export default function OfficialLineupCardModal({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [editingZone, onClose]);
-
-  // Helper to get player by ID
-  const getPlayer = (id) => (Array.isArray(roster) ? roster.find(p => p.id === id) : null);
+  }, [isOpen, editingZone, onClose]);
 
   // Identify Liberos and Captain
   const primaryLibero = useMemo(() => {
@@ -133,6 +129,11 @@ export default function OfficialLineupCardModal({
   const captain = useMemo(() => {
     return Array.isArray(roster) ? roster.find(p => p.isCaptain) : null;
   }, [roster]);
+
+  if (!isOpen) return null;
+
+  // Helper to get player by ID
+  const getPlayer = (id) => (Array.isArray(roster) ? roster.find(p => p.id === id) : null);
 
   // Official Volleyball 6-Box Zones in Standard Scoresheet Order:
   // Top Row (Net side): Zone IV (Left Front), Zone III (Middle Front), Zone II (Right Front)

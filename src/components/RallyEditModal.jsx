@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X,
   Edit3,
@@ -24,14 +24,24 @@ export default function RallyEditModal({
   onSavePoint,
   onDeletePoint
 }) {
-  if (!isOpen || !point) return null;
-
-  const [pointWonBy, setPointWonBy] = useState(point.pointWonBy || 'us');
-  const [earnedType, setEarnedType] = useState(point.earnedType || 'kill');
-  const [earnedPlayerId, setEarnedPlayerId] = useState(point.earnedPlayerId || null);
-  const [errorTypeId, setErrorTypeId] = useState(point.errorTypeId || 'unspecified_error');
-  const [errorPlayerId, setErrorPlayerId] = useState(point.errorPlayerId || null);
+  const [pointWonBy, setPointWonBy] = useState(point?.pointWonBy || 'us');
+  const [earnedType, setEarnedType] = useState(point?.earnedType || 'kill');
+  const [earnedPlayerId, setEarnedPlayerId] = useState(point?.earnedPlayerId || null);
+  const [errorTypeId, setErrorTypeId] = useState(point?.errorTypeId || 'unspecified_error');
+  const [errorPlayerId, setErrorPlayerId] = useState(point?.errorPlayerId || null);
   const [isOverturned, setIsOverturned] = useState(false);
+
+  useEffect(() => {
+    if (!point) return;
+    setPointWonBy(point.pointWonBy || 'us');
+    setEarnedType(point.earnedType || 'kill');
+    setEarnedPlayerId(point.earnedPlayerId || null);
+    setErrorTypeId(point.errorTypeId || 'unspecified_error');
+    setErrorPlayerId(point.errorPlayerId || null);
+    setIsOverturned(false);
+  }, [point]);
+
+  if (!isOpen || !point) return null;
 
   const isUs = pointWonBy === 'us';
 

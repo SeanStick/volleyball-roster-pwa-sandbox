@@ -34,8 +34,6 @@ export default function PlayingTimeModal({
   currentLineup = {},
   teamName = 'Our Team'
 }) {
-  if (!isOpen) return null;
-
   const [selectedSetFilter, setSelectedSetFilter] = useState('ALL');
   const [toastMessage, setToastMessage] = useState('');
 
@@ -49,6 +47,8 @@ export default function PlayingTimeModal({
   const playingStats = useMemo(() => {
     return computePlayingTimeStats(activePoints, roster, matchStats, currentLineup);
   }, [activePoints, roster, matchStats, currentLineup]);
+
+  if (!isOpen) return null;
 
   const totalPointsCount = activePoints.length;
 

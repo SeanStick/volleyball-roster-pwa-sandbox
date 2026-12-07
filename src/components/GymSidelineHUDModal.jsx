@@ -48,11 +48,19 @@ export default function GymSidelineHUDModal({
   onOpenGeminiCoach = null,
   teamName = 'Our Team'
 }) {
-  if (!isOpen) return null;
-
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPlayingTimeOpen, setIsPlayingTimeOpen] = useState(false);
   const lastScoreTapRef = useRef(0);
+
+  useEffect(() => {
+    const handleFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', handleFsChange);
+    return () => document.removeEventListener('fullscreenchange', handleFsChange);
+  }, []);
+
+  if (!isOpen) return null;
 
   const handleSafePlusUs = () => {
     const now = Date.now();
@@ -92,14 +100,6 @@ export default function GymSidelineHUDModal({
       }
     }
   };
-
-  useEffect(() => {
-    const handleFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
-    };
-    document.addEventListener('fullscreenchange', handleFsChange);
-    return () => document.removeEventListener('fullscreenchange', handleFsChange);
-  }, []);
 
   // Server player calculation
   const currentServer = (() => {

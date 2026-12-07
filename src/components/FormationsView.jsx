@@ -18,7 +18,8 @@ import {
   Archive,
   ChevronDown,
   BookOpen,
-  Layout
+  Layout,
+  Move
 } from 'lucide-react';
 import VolleyballIcon from './icons/VolleyballIcon';
 import confetti from 'canvas-confetti';

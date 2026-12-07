@@ -22,7 +22,8 @@ import {
   Flag,
   FolderOpen,
   ChevronDown,
-  FileText
+  FileText,
+  Zap
 } from 'lucide-react';
 import VolleyballIcon from './icons/VolleyballIcon';
 import confetti from 'canvas-confetti';
@@ -52,6 +53,12 @@ import Formation62MismatchModal from './Formation62MismatchModal';
 import AutoFillLineupModal from './AutoFillLineupModal';
 import RallyOutcomeModal from './RallyOutcomeModal';
 import LoadSavedLineupModal from './LoadSavedLineupModal';
+import Smart62LineupModal from './Smart62LineupModal';
+import Smart62LiveBar from './Smart62LiveBar';
+import {
+  computeSmart62Transition,
+  getSmart62RotationStep
+} from '../services/smart62Engine';
 
 export default function CourtView({
   roster,
@@ -73,6 +80,8 @@ export default function CourtView({
   setMaxSubs,
   enforcePositionLock,
   setEnforcePositionLock,
+  smart62Plan = null,
+  setSmart62Plan = null,
   onUpdatePlayerPosition,
   matchStats,
   savedPresets = [],
@@ -103,6 +112,9 @@ export default function CourtView({
 
   // Auto-Fill Starting 6 Modal
   const [isAutoFillModalOpen, setIsAutoFillModalOpen] = useState(false);
+
+  // ⚡ Smart 6-2 Lineup & Auto-Sub Playbook Modal
+  const [isSmart62ModalOpen, setIsSmart62ModalOpen] = useState(false);
 
   // Drag & Drop Rotation Customization Mode
   const [isDragDropMode, setIsDragDropMode] = useState(false);
@@ -165,9 +177,10 @@ export default function CourtView({
       liberoServingRotation,
       subHistory,
       maxSubs,
-      enforcePositionLock
+      enforcePositionLock,
+      smart62Plan
     });
-  }, [lineup, startingLineup, rotation, phase, liberoExchanges, liberoServingRotation, subHistory, maxSubs, enforcePositionLock]);
+  }, [lineup, startingLineup, rotation, phase, liberoExchanges, liberoServingRotation, subHistory, maxSubs, enforcePositionLock, smart62Plan]);
 
   const getPlayer = (id) => roster.find(p => p.id === id);
 
@@ -233,12 +246,121 @@ export default function CourtView({
   };
 
   /**
+   * Smart 6-2 Auto-Sub Plan Handlers
+   */
+  const currentSmart62Step = smart62Plan?.enabled
+    ? getSmart62RotationStep(smart62Plan, rotation, roster)
+    : null;
+
+  const handleActivateSmart62Plan = (plan) => {
+    if (!plan) return;
+    if (setSmart62Plan) setSmart62Plan(plan);
+    setLineup(plan.startingLineup);
+    setStartingLineup(plan.startingLineup);
+    setLiberoExchanges(plan.initialLiberoExchanges || {});
+    setLiberoServingRotation(plan.liberoServingRotation ?? null);
+    setRotation(1);
+    setPhase(plan.config?.serveState === 'receive' ? 'receive' : 'serve');
+    setSubHistory([]);
+    setReentryPromptData(null);
+  };
+
+  const handleDisableSmart62Plan = () => {
+    if (setSmart62Plan) setSmart62Plan(null);
+  };
+
+  const handleToggleSmart62AutoExecute = () => {
+    if (!smart62Plan || !setSmart62Plan) return;
+    setSmart62Plan({
+      ...smart62Plan,
+      config: {
+        ...smart62Plan.config,
+        autoExecute: !smart62Plan.config?.autoExecute
+      }
+    });
+  };
+
+  const handleApplyPendingSmart62Subs = (targetRotNum = rotation) => {
+    if (!smart62Plan?.enabled) return;
+    const transition = computeSmart62Transition({
+      plan: smart62Plan,
+      targetRotation: targetRotNum,
+      currentLineup: lineup,
+      roster,
+      subHistory,
+      maxSubs,
+      matchStats
+    });
+    if (!transition) return;
+
+    setLineup(transition.nextLineup);
+    setLiberoExchanges(transition.nextLiberoExchanges);
+    if (transition.nextLiberoServingRotation !== undefined) {
+      setLiberoServingRotation(transition.nextLiberoServingRotation);
+    }
+    if (transition.newHistoryEntries.length > 0) {
+      setSubHistory((prev) => [...transition.newHistoryEntries, ...prev]);
+    }
+    setReentryPromptData(null);
+    try {
+      confetti({ particleCount: 30, spread: 50, origin: { y: 0.55 } });
+    } catch {
+      // ignore
+    }
+  };
+
+  /**
    * Clockwise Rotation Handler with Multi-step Volleyball Rules Validation:
-   * 1. Libero Front-Row Exit check (Zone 5 -> Zone 4).
-   * 2. Libero Serving Rotation Decision check (Zone 2 -> Zone 1).
+   * 1. Fast-Pace Smart 6-2 Auto-Sub Plan (if active).
+   * 2. Libero Front-Row Exit check (Zone 5 -> Zone 4).
+   * 3. Libero Serving Rotation Decision check (Zone 2 -> Zone 1).
    * @param {boolean} switchToServe - Whether to set phase to 'serve' after rotation
    */
   const handleNextRotation = (switchToServe = false) => {
+    const nextRotationNum = rotation === 6 ? 1 : rotation + 1;
+
+    // Fast-Pace Smart 6-2 Auto-Sub Path
+    if (smart62Plan?.enabled) {
+      if (smart62Plan.config?.autoExecute) {
+        const transition = computeSmart62Transition({
+          plan: smart62Plan,
+          targetRotation: nextRotationNum,
+          currentLineup: lineup,
+          roster,
+          subHistory,
+          maxSubs,
+          matchStats
+        });
+        if (transition) {
+          setLineup(transition.nextLineup);
+          setRotation(nextRotationNum);
+          setLiberoExchanges(transition.nextLiberoExchanges);
+          if (transition.nextLiberoServingRotation !== undefined) {
+            setLiberoServingRotation(transition.nextLiberoServingRotation);
+          }
+          if (switchToServe) setPhase('serve');
+          if (transition.newHistoryEntries.length > 0) {
+            setSubHistory((prev) => [...transition.newHistoryEntries, ...prev]);
+          }
+          setReentryPromptData(null);
+          return;
+        }
+      } else {
+        // 1-Tap Confirm Mode: rotate cleanly without blocking modals, keeping Libero legal,
+        // and let Smart62LiveBar display the 1-tap "Apply All R# Subs" button!
+        const rotated = rotateLineupClockwise(lineup);
+        const violation = checkLineupFrontRowLiberoViolation(rotated, roster, liberoExchanges);
+        if (violation.hasViolation && violation.replacedPlayer) {
+          rotated[violation.zoneKey] = violation.replacedPlayer.id;
+        }
+        setLineup(rotated);
+        setRotation(nextRotationNum);
+        if (switchToServe) setPhase('serve');
+        setReentryPromptData(null);
+        return;
+      }
+    }
+
     // Step 1: Check if Libero in Zone 5 will rotate into Zone 4 (Left Front)
     const exitCheck = checkLiberoRotationViolation(lineup, roster, liberoExchanges);
 
@@ -260,7 +382,6 @@ export default function CourtView({
     }
 
     // Step 2: Check Libero Serving Opportunity in Zone 1 (Server Position)
-    const nextRotationNum = rotation === 6 ? 1 : rotation + 1;
     const incomingServerId = lineup.pos2;
     const incomingServer = getPlayer(incomingServerId);
 
@@ -310,13 +431,23 @@ export default function CourtView({
    * Handle Counter-Clockwise Rotation
    */
   const handlePrevRotation = () => {
+    const prevRot = rotation === 1 ? 6 : rotation - 1;
+    if (smart62Plan?.enabled) {
+      const step = getSmart62RotationStep(smart62Plan, prevRot, roster);
+      if (step?.lineup) {
+        setLineup(step.lineup);
+        setLiberoExchanges(step.liberoExchanges || {});
+        setRotation(prevRot);
+        return;
+      }
+    }
     let prev = rotateLineupCounterClockwise(lineup);
     const violation = checkLineupFrontRowLiberoViolation(prev, roster, liberoExchanges);
     if (violation.hasViolation && violation.replacedPlayer) {
       prev[violation.zoneKey] = violation.replacedPlayer.id;
     }
     setLineup(prev);
-    setRotation(r => (r === 1 ? 6 : r - 1));
+    setRotation(prevRot);
   };
 
   /**
@@ -324,6 +455,31 @@ export default function CourtView({
    */
   const handleSelectRotation = (targetRot) => {
     if (targetRot === rotation) return;
+
+    if (smart62Plan?.enabled) {
+      const transition = computeSmart62Transition({
+        plan: smart62Plan,
+        targetRotation: targetRot,
+        currentLineup: lineup,
+        roster,
+        subHistory,
+        maxSubs,
+        matchStats
+      });
+      if (transition) {
+        setLineup(transition.nextLineup);
+        setLiberoExchanges(transition.nextLiberoExchanges);
+        if (transition.nextLiberoServingRotation !== undefined) {
+          setLiberoServingRotation(transition.nextLiberoServingRotation);
+        }
+        setRotation(targetRot);
+        if (smart62Plan.config?.autoExecute && transition.newHistoryEntries.length > 0) {
+          setSubHistory((prev) => [...transition.newHistoryEntries, ...prev]);
+        }
+        confetti({ particleCount: 20, spread: 40, origin: { y: 0.7 } });
+        return;
+      }
+    }
 
     // Calculate clockwise steps from current rotation
     const steps = (targetRot - rotation + 6) % 6;
@@ -762,6 +918,23 @@ export default function CourtView({
     const isDragged = draggedZoneKey === zoneKey;
     const isDropTarget = dropTargetZoneKey === zoneKey;
 
+    // Smart 6-2 visual auto-sub indicator for this zone in the current rotation
+    const smartZoneSub = currentSmart62Step?.zoneChanges?.[zoneKey] || null;
+    const isSmartSubApplied = Boolean(smartZoneSub && playerId === smartZoneSub.incomingPlayerId);
+    const isSmartSubPending = Boolean(smartZoneSub && playerId !== smartZoneSub.incomingPlayerId);
+
+    const smartZoneStyle = isSmartSubApplied
+      ? {
+          boxShadow: smartZoneSub.isLiberoExchange
+            ? '0 0 0 2px #a855f7, 0 6px 18px rgba(168, 85, 247, 0.35)'
+            : '0 0 0 2px #10b981, 0 6px 18px rgba(16, 185, 129, 0.35)'
+        }
+      : isSmartSubPending
+      ? {
+          boxShadow: '0 0 0 2px #f59e0b, 0 6px 18px rgba(245, 158, 11, 0.35)'
+        }
+      : {};
+
     return (
       <div
         className={`court-zone-slot ${player ? 'filled' : ''} ${isServer && phase === 'serve' ? 'is-server' : ''} ${isFrontRow ? 'zone-front-row' : 'zone-back-row'} ${isDragDropMode ? 'is-draggable-mode' : ''} ${isDragged ? 'is-dragging-source' : ''} ${isDropTarget ? 'is-drop-target' : ''}`}
@@ -776,7 +949,7 @@ export default function CourtView({
           }
         }}
         title={isDragDropMode ? `Drag ${player?.name || 'this zone'} to swap with another zone` : `Click to sub in ${zoneName}`}
-        style={isDropTarget ? { borderColor: '#f59e0b', background: 'rgba(245, 158, 11, 0.15)', transform: 'scale(1.02)' } : (isDragged ? { opacity: 0.5 } : {})}
+        style={isDropTarget ? { borderColor: '#f59e0b', background: 'rgba(245, 158, 11, 0.15)', transform: 'scale(1.02)' } : (isDragged ? { opacity: 0.5 } : smartZoneStyle)}
       >
         {/* Zone Header Badges */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', marginBottom: '0.25rem' }}>
@@ -826,6 +999,42 @@ export default function CourtView({
             {isLibero && (
               <div className="libero-covering-tag">
                 {replacedPlayer ? `Covering: #${replacedPlayer.number || ''} ${replacedPlayer.name ? replacedPlayer.name.split(' ')[0] : ''}` : 'Libero (Back Row)'}
+              </div>
+            )}
+
+            {/* Smart 6-2 Auto-Sub Visual Call-Out Pill */}
+            {isSmartSubApplied && smartZoneSub && (
+              <div
+                style={{
+                  marginTop: '0.2rem',
+                  padding: '2px 7px',
+                  borderRadius: '999px',
+                  fontSize: '0.62rem',
+                  fontWeight: 900,
+                  background: smartZoneSub.isLiberoExchange ? '#7c3aed' : '#059669',
+                  color: '#ffffff',
+                  letterSpacing: '0.02em',
+                  whiteSpace: 'nowrap'
+                }}
+              >
+                {smartZoneSub.isLiberoExchange ? 'FREE L IN' : 'AUTO-SUB IN'} • for #{smartZoneSub.outgoingPlayer?.number ?? '?'}
+              </div>
+            )}
+            {isSmartSubPending && smartZoneSub && (
+              <div
+                style={{
+                  marginTop: '0.2rem',
+                  padding: '2px 7px',
+                  borderRadius: '999px',
+                  fontSize: '0.62rem',
+                  fontWeight: 900,
+                  background: '#d97706',
+                  color: '#ffffff',
+                  letterSpacing: '0.02em',
+                  whiteSpace: 'nowrap'
+                }}
+              >
+                SUB IN: #{smartZoneSub.incomingPlayer?.number ?? '?'}
               </div>
             )}
 
@@ -1034,6 +1243,32 @@ export default function CourtView({
               <span style={{ color: '#e9d5ff' }}>L=R{liberoServingRotation}</span>
             </div>
           )}
+
+          {/* ⚡ 1-Tap Smart 6-2 Auto-Sub Button */}
+          <button
+            type="button"
+            className="subs-status-pill"
+            onClick={() => setIsSmart62ModalOpen(true)}
+            style={{
+              borderColor: smart62Plan?.enabled ? '#f59e0b' : 'rgba(245, 158, 11, 0.55)',
+              background: smart62Plan?.enabled
+                ? 'linear-gradient(135deg, #f59e0b, #ea580c)'
+                : 'rgba(245, 158, 11, 0.16)',
+              padding: '0.3rem 0.68rem',
+              fontSize: '0.75rem',
+              color: smart62Plan?.enabled ? '#ffffff' : '#fcd34d',
+              fontWeight: 900,
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.32rem',
+              boxShadow: smart62Plan?.enabled ? '0 3px 12px rgba(245, 158, 11, 0.4)' : 'none'
+            }}
+            title="Smart 6-2 Lineup & Auto-Sub Playbook (R1–R6)"
+          >
+            <Zap size={13} />
+            <span>{smart62Plan?.enabled ? '6-2 Auto: ON' : '6-2 Smart Sub'}</span>
+          </button>
 
           {/* Official R2 Lineup Card Button */}
           {onOpenR2LineupCard && (
@@ -1253,8 +1488,20 @@ export default function CourtView({
         </div>
       )}
 
+      {/* ⚡ Smart 6-2 Live In-Game Auto-Sub Bar & R1–R6 Playbook */}
+      <Smart62LiveBar
+        smart62Plan={smart62Plan}
+        rotation={rotation}
+        lineup={lineup}
+        roster={roster}
+        onApplyPendingSubs={handleApplyPendingSmart62Subs}
+        onToggleAutoExecute={handleToggleSmart62AutoExecute}
+        onOpenSetupModal={() => setIsSmart62ModalOpen(true)}
+        onSelectRotation={handleSelectRotation}
+      />
+
       {/* 💡 6-2 Smart Substitution Tactical Prompt Banner */}
-      {activeSubRec && (
+      {!smart62Plan?.enabled && activeSubRec && (
         <div style={{
           background: 'linear-gradient(135deg, rgba(245, 158, 11, 0.22), rgba(15, 23, 42, 0.95))',
           border: '1px solid #f59e0b',
@@ -1313,7 +1560,7 @@ export default function CourtView({
       )}
 
       {/* Libero Re-Entry Notification Banner (When Libero is on Bench and back row has a candidate) */}
-      {reentryPromptData && (
+      {!smart62Plan?.enabled && reentryPromptData && (
         <div style={{
           background: 'linear-gradient(135deg, rgba(124, 58, 237, 0.2), rgba(30, 41, 59, 0.8))',
           border: '1px solid #8b5cf6',
@@ -1520,6 +1767,17 @@ export default function CourtView({
         roster={roster}
         currentPhase={phase}
         onApplyLineup={handleApplyAutoFill}
+      />
+
+      {/* 7b. Smart 6-2 Lineup & Auto-Sub Playbook Modal */}
+      <Smart62LineupModal
+        isOpen={isSmart62ModalOpen}
+        onClose={() => setIsSmart62ModalOpen(false)}
+        roster={roster}
+        currentPhase={phase}
+        activePlan={smart62Plan}
+        onActivatePlan={handleActivateSmart62Plan}
+        onDisablePlan={handleDisableSmart62Plan}
       />
 
       {/* 8. Rally Outcome & Side-Out Score Prompt Modal */}

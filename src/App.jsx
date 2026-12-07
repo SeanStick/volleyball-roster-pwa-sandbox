@@ -68,6 +68,7 @@ import { notificationService } from './services/notificationService';
 import { soundEffectsService } from './services/soundEffectsService';
 import { firebaseService } from './services/firebaseService';
 import { rotateLineupClockwise, checkLineupFrontRowLiberoViolation, ZONE_LABELS } from './services/volleyballRules';
+import { computeSmart62Transition } from './services/smart62Engine';
 import './styles/court.css';
 import './styles/formations.css';
 import './styles/stats.css';
@@ -204,6 +205,7 @@ export default function App() {
   const [subHistory, setSubHistory] = useState(() => savedMatchState?.subHistory || []);
   const [maxSubs, setMaxSubs] = useState(() => savedMatchState?.maxSubs || 12);
   const [enforcePositionLock, setEnforcePositionLock] = useState(() => savedMatchState?.enforcePositionLock || false);
+  const [smart62Plan, setSmart62Plan] = useState(() => savedMatchState?.smart62Plan || null);
 
   // Match Stats & History State (Fully Lifted to App Level for 100% Cross-Device Sync)
   const [matchStats, setMatchStats] = useState(() => storageService.getMatchStats());
@@ -325,7 +327,8 @@ export default function App() {
         liberoServingRotation: nextLiberoServeRot,
         subHistory: nextSubs,
         maxSubs: nextMaxSubs,
-        enforcePositionLock: nextLock
+        enforcePositionLock: nextLock,
+        smart62Plan: ms.smart62Plan || null
       };
 
       lastScoreStateRef.current = {
@@ -377,6 +380,7 @@ export default function App() {
       setSubHistory(nextSubs);
       setMaxSubs(nextMaxSubs);
       setEnforcePositionLock(nextLock);
+      setSmart62Plan(nextMatchState.smart62Plan);
       setMatchStats(nextStats);
       setMatchHistory(nextHistory);
       setDaySchedule(nextSchedule);
@@ -430,7 +434,8 @@ export default function App() {
         liberoServingRotation,
         subHistory,
         maxSubs,
-        enforcePositionLock
+        enforcePositionLock,
+        smart62Plan
       },
       matchStats,
       matchHistory,
@@ -896,6 +901,7 @@ export default function App() {
           if (Array.isArray(ms.subHistory)) setSubHistory(ms.subHistory);
           if (ms.maxSubs !== undefined) setMaxSubs(ms.maxSubs);
           if (ms.enforcePositionLock !== undefined) setEnforcePositionLock(ms.enforcePositionLock);
+          if (ms.smart62Plan !== undefined) setSmart62Plan(ms.smart62Plan);
           storageService.saveMatchState(ms);
         }
 
@@ -1441,7 +1447,8 @@ export default function App() {
         liberoServingRotation,
         subHistory,
         maxSubs,
-        enforcePositionLock
+        enforcePositionLock,
+        smart62Plan
       },
       matchStats,
       matchHistory,
@@ -2063,6 +2070,54 @@ export default function App() {
 
   const handleUpdateRotation = (newRotation) => {
     if (newRotation === rotation) return;
+
+    // Fast-Pace Smart 6-2 Auto-Sub Execution
+    if (smart62Plan?.enabled && smart62Plan?.config?.autoExecute) {
+      const transition = computeSmart62Transition({
+        plan: smart62Plan,
+        targetRotation: newRotation,
+        currentLineup: lineup,
+        roster,
+        subHistory,
+        maxSubs,
+        matchStats
+      });
+      if (transition) {
+        const nextSubHist = transition.newHistoryEntries.length > 0
+          ? [...transition.newHistoryEntries, ...subHistory]
+          : subHistory;
+        setLineup(transition.nextLineup);
+        setRotation(newRotation);
+        setLiberoExchanges(transition.nextLiberoExchanges);
+        if (transition.nextLiberoServingRotation !== undefined) {
+          setLiberoServingRotation(transition.nextLiberoServingRotation);
+        }
+        if (transition.newHistoryEntries.length > 0) {
+          setSubHistory(nextSubHist);
+          setSyncToast({
+            type: 'court_change',
+            title: `R${newRotation} 6-2 Auto-Sub Applied`,
+            message: transition.appliedSubs.map((s) => s.writtenLine).join(' • ')
+          });
+        }
+        syncCloudImmediately({
+          matchState: {
+            lineup: transition.nextLineup,
+            startingLineup,
+            rotation: newRotation,
+            phase,
+            liberoExchanges: transition.nextLiberoExchanges,
+            liberoServingRotation: transition.nextLiberoServingRotation ?? liberoServingRotation,
+            subHistory: nextSubHist,
+            maxSubs,
+            enforcePositionLock,
+            smart62Plan
+          }
+        });
+        return;
+      }
+    }
+
     const steps = (newRotation - rotation + 6) % 6;
     let current = { ...lineup };
     let detectedViolation = null;
@@ -2143,14 +2198,42 @@ export default function App() {
     let nextRot = rotation;
     let nextPhase = phase;
     let nextLineup = lineup;
+    let nextLiberoExchanges = liberoExchanges;
+    let nextLiberoServeRot = liberoServingRotation;
+    let nextSubHistory = subHistory;
     let autoSubTriggered = null;
+    let smart62Applied = null;
 
     if (phase === 'receive') {
       nextRot = rotation === 6 ? 1 : rotation + 1;
-      nextLineup = rotateLineupClockwise(lineup);
-      const violation = checkLineupFrontRowLiberoViolation(nextLineup, roster, liberoExchanges);
-      if (violation.hasViolation && violation.replacedPlayer) {
-        autoSubTriggered = violation;
+      if (smart62Plan?.enabled && smart62Plan?.config?.autoExecute) {
+        const transition = computeSmart62Transition({
+          plan: smart62Plan,
+          targetRotation: nextRot,
+          currentLineup: lineup,
+          roster,
+          subHistory,
+          maxSubs,
+          matchStats: nextStats
+        });
+        if (transition) {
+          smart62Applied = transition;
+          nextLineup = transition.nextLineup;
+          nextLiberoExchanges = transition.nextLiberoExchanges;
+          if (transition.nextLiberoServingRotation !== undefined) {
+            nextLiberoServeRot = transition.nextLiberoServingRotation;
+          }
+          if (transition.newHistoryEntries.length > 0) {
+            nextSubHistory = [...transition.newHistoryEntries, ...subHistory];
+          }
+        }
+      }
+      if (!smart62Applied) {
+        nextLineup = rotateLineupClockwise(lineup);
+        const violation = checkLineupFrontRowLiberoViolation(nextLineup, roster, liberoExchanges);
+        if (violation.hasViolation && violation.replacedPlayer) {
+          autoSubTriggered = violation;
+        }
       }
       nextPhase = 'serve';
     }
@@ -2217,6 +2300,18 @@ export default function App() {
       setLineup(nextLineup);
       setRotation(nextRot);
       setPhase(nextPhase);
+      if (smart62Applied) {
+        setLiberoExchanges(nextLiberoExchanges);
+        setLiberoServingRotation(nextLiberoServeRot);
+        if (smart62Applied.newHistoryEntries.length > 0) {
+          setSubHistory(nextSubHistory);
+          setSyncToast({
+            type: 'court_change',
+            title: `R${nextRot} 6-2 Auto-Sub Applied`,
+            message: smart62Applied.appliedSubs.map((s) => s.writtenLine).join(' • ')
+          });
+        }
+      }
     }
 
     setMatchStats(nextStats);
@@ -2230,11 +2325,12 @@ export default function App() {
         startingLineup,
         rotation: nextRot,
         phase: nextPhase,
-        liberoExchanges,
-        liberoServingRotation,
-        subHistory,
+        liberoExchanges: nextLiberoExchanges,
+        liberoServingRotation: nextLiberoServeRot,
+        subHistory: nextSubHistory,
         maxSubs,
-        enforcePositionLock
+        enforcePositionLock,
+        smart62Plan
       },
       lastScoreEvent: scoreEvent
     });
@@ -3732,6 +3828,8 @@ export default function App() {
           setMaxSubs={setMaxSubs}
           enforcePositionLock={enforcePositionLock}
           setEnforcePositionLock={setEnforcePositionLock}
+          smart62Plan={smart62Plan}
+          setSmart62Plan={setSmart62Plan}
           onUpdatePlayerPosition={handleUpdatePlayerPosition}
           matchStats={matchStats}
           savedPresets={savedLineupPresets}

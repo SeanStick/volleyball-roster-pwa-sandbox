@@ -136,99 +136,8 @@ export const SAMPLE_MATCH_HISTORY = [
   }
 ];
 
-export const INITIAL_SAMPLE_ROSTER = [
-  {
-    id: 'p-1',
-    name: 'Maya Lin',
-    number: 7,
-    position: 'Setter',
-    secondaryPosition: 'Right Side',
-    isCaptain: true,
-    isStarter: true,
-    isFirstServer: true,
-    height: '5\'9"',
-    status: 'Active',
-    notes: ''
-  },
-  {
-    id: 'p-2',
-    name: 'Chloe Rivera',
-    number: 14,
-    position: 'Outside Hitter',
-    secondaryPosition: 'Defensive Specialist',
-    isCaptain: false,
-    isStarter: true,
-    isFirstServer: false,
-    height: '5\'11"',
-    status: 'Active',
-    notes: ''
-  },
-  {
-    id: 'p-3',
-    name: 'Avery Chen',
-    number: 11,
-    position: 'Middle Blocker',
-    secondaryPosition: '',
-    isCaptain: false,
-    isStarter: true,
-    isFirstServer: false,
-    height: '6\'1"',
-    status: 'Active',
-    notes: ''
-  },
-  {
-    id: 'p-4',
-    name: 'Kendall Scott',
-    number: 4,
-    position: 'Defensive Specialist',
-    secondaryPosition: 'Outside Hitter',
-    isCaptain: false,
-    isStarter: true,
-    isFirstServer: false,
-    height: '5\'7"',
-    status: 'Active',
-    notes: ''
-  },
-  {
-    id: 'p-5',
-    name: 'Piper Reed',
-    number: 9,
-    position: 'Libero',
-    secondaryPosition: '',
-    isCaptain: false,
-    isStarter: true,
-    isFirstServer: false,
-    height: '5\'6"',
-    status: 'Active',
-    notes: ''
-  },
-  {
-    id: 'p-6',
-    name: 'Brooke Bennett',
-    number: 18,
-    position: 'Setter',
-    secondaryPosition: 'Right Side',
-    isCaptain: false,
-    isStarter: true,
-    isFirstServer: false,
-    height: '5\'10"',
-    status: 'Active',
-    notes: ''
-  },
-  {
-    id: 'p-7',
-    name: 'Hailey Cooper',
-    number: 2,
-    position: 'Outside Hitter',
-    secondaryPosition: 'Right Side',
-    isCaptain: false,
-    isStarter: false,
-    isFirstServer: false,
-    height: '5\'10"',
-    status: 'Active',
-    notes: ''
-  }
-];
+// Default sample roster removed — new squads start with a clean empty roster
+export const INITIAL_SAMPLE_ROSTER = [];
 
 export const INITIAL_TEAM_SETTINGS = {
   teamName: 'Apex Elite - 16U',
@@ -307,6 +216,152 @@ export function cloneRosterWithFreshIds(sourceRoster, newTeamId) {
   return { clonedRoster, idMap };
 }
 
+const VALID_PLAYER_STATUSES = new Set(['Active', 'Injured', 'Inactive', 'Absent', 'Bench', 'Reserve']);
+
+/**
+ * Validates a roster before saving locally or to Firestore to prevent cross-team bleed,
+ * duplicate IDs, malformed entries, and cross-squad player ID collisions.
+ */
+export function validateRosterForSave(rosterList, targetTeamId, options = {}) {
+  const { skipCacheCrossCheck = false } = options;
+  const errors = [];
+  const warnings = [];
+  const foreignPlayers = [];
+  const crossTeamIdConflicts = [];
+  const duplicateIds = [];
+  const duplicateIdentities = [];
+
+  if (!targetTeamId || typeof targetTeamId !== 'string') {
+    errors.push('Missing targetTeamId — cannot save roster without explicit squad ownership.');
+    return {
+      valid: false,
+      blocked: true,
+      sanitizedRoster: [],
+      errors,
+      warnings,
+      foreignPlayers,
+      crossTeamIdConflicts,
+      duplicateIds,
+      duplicateIdentities
+    };
+  }
+
+  if (!Array.isArray(rosterList)) {
+    errors.push('Roster must be an array.');
+    return {
+      valid: false,
+      blocked: true,
+      sanitizedRoster: [],
+      errors,
+      warnings,
+      foreignPlayers,
+      crossTeamIdConflicts,
+      duplicateIds,
+      duplicateIdentities
+    };
+  }
+
+  // Build map of player IDs known to belong to OTHER squads in local per-team cache
+  const otherTeamPlayerIds = new Map(); // playerId -> otherTeamId
+  if (!skipCacheCrossCheck && typeof localStorage !== 'undefined') {
+    try {
+      const rawCache = localStorage.getItem(TEAM_BUNDLES_CACHE_KEY);
+      if (rawCache) {
+        const cacheMap = JSON.parse(rawCache);
+        if (cacheMap && typeof cacheMap === 'object') {
+          Object.entries(cacheMap).forEach(([otherTid, bundle]) => {
+            if (otherTid === targetTeamId || !Array.isArray(bundle?.roster)) return;
+            bundle.roster.forEach((p) => {
+              if (p?.id && p.teamId === otherTid) {
+                otherTeamPlayerIds.set(p.id, otherTid);
+              }
+            });
+          });
+        }
+      }
+    } catch {
+      // ignore storage read issues
+    }
+  }
+
+  const byId = new Map();
+  const seenIdentity = new Set();
+
+  for (const rawPlayer of rosterList) {
+    if (!rawPlayer || typeof rawPlayer !== 'object') {
+      warnings.push('Skipped null or non-object player entry.');
+      continue;
+    }
+    const id = String(rawPlayer.id || '').trim();
+    const name = String(rawPlayer.name || '').trim();
+    if (!id || !name) {
+      warnings.push(`Skipped malformed player entry (missing id or name).`);
+      continue;
+    }
+
+    // 1. Strict foreign teamId check
+    if (rawPlayer.teamId && rawPlayer.teamId !== targetTeamId) {
+      foreignPlayers.push({ id, name, foundTeamId: rawPlayer.teamId, expectedTeamId: targetTeamId });
+      errors.push(`Blocked foreign player "${name}" (${id}) belonging to squad "${rawPlayer.teamId}" from saving into "${targetTeamId}".`);
+      continue;
+    }
+
+    // 2. Cross-squad ID collision check (catches unstamped players leaking from another squad)
+    if (!rawPlayer.teamId && otherTeamPlayerIds.has(id)) {
+      const ownerTid = otherTeamPlayerIds.get(id);
+      crossTeamIdConflicts.push({ id, name, ownerTeamId: ownerTid });
+      errors.push(`Blocked unstamped player "${name}" (${id}) whose ID belongs to squad "${ownerTid}".`);
+      continue;
+    }
+
+    const normalizedStatus = VALID_PLAYER_STATUSES.has(rawPlayer.status) ? rawPlayer.status : 'Active';
+    const normalizedPlayer = {
+      ...rawPlayer,
+      id,
+      name,
+      status: normalizedStatus,
+      teamId: targetTeamId
+    };
+
+    // 3. Deduplicate by player.id (keep newest updatedAt)
+    const existing = byId.get(id);
+    if (existing) {
+      duplicateIds.push(id);
+      warnings.push(`Deduplicated duplicate player ID "${id}" (${name}).`);
+      const prevTime = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
+      const nextTime = normalizedPlayer.updatedAt ? new Date(normalizedPlayer.updatedAt).getTime() : 0;
+      if (nextTime >= prevTime) {
+        byId.set(id, normalizedPlayer);
+      }
+      continue;
+    }
+
+    // 4. Track duplicate (number + name) identity warning within the same squad
+    const numKey = String(normalizedPlayer.number ?? '').trim().toLowerCase();
+    const identityKey = `${numKey}::${name.toLowerCase()}`;
+    if (seenIdentity.has(identityKey)) {
+      duplicateIdentities.push({ id, name, number: normalizedPlayer.number });
+      warnings.push(`Duplicate player identity detected in squad "${targetTeamId}": #${normalizedPlayer.number ?? '?'} ${name}.`);
+    } else {
+      seenIdentity.add(identityKey);
+    }
+
+    byId.set(id, normalizedPlayer);
+  }
+
+  return {
+    valid: errors.length === 0,
+    blocked: foreignPlayers.length > 0 || crossTeamIdConflicts.length > 0,
+    sanitizedRoster: Array.from(byId.values()),
+    errors,
+    warnings,
+    foreignPlayers,
+    crossTeamIdConflicts,
+    duplicateIds,
+    duplicateIdentities
+  };
+}
+
 export const storageService = {
   getRoster() {
     try {
@@ -320,47 +375,28 @@ export const storageService = {
         }
       }
       if (!data) {
-        this.saveRoster(INITIAL_SAMPLE_ROSTER);
-        return INITIAL_SAMPLE_ROSTER;
+        return [];
       }
       const parsed = JSON.parse(data);
-      if (Array.isArray(parsed)) {
-        // Automatic migration of legacy real default names to fictitious names
-        const NAME_MIGRATIONS = {
-          'Aubrie Stickrod': 'Maya Lin',
-          'Reese Stickrod': 'Maya Lin',
-          'Gracyn Brandt': 'Chloe Rivera',
-          'Lexi Wright': 'Avery Chen',
-          'Tierney Hicks': 'Kendall Scott',
-          'Lucy Wetrich': 'Piper Reed',
-          'Baylee King': 'Brooke Bennett',
-          'Aliza Jackson': 'Hailey Cooper'
-        };
-        let updated = false;
-        const migrated = parsed.map(p => {
-          if (p && NAME_MIGRATIONS[p.name]) {
-            updated = true;
-            return { ...p, name: NAME_MIGRATIONS[p.name] };
-          }
-          return p;
-        });
-        if (updated) {
-          this.saveRoster(migrated);
-          return migrated;
-        }
-      }
-      return parsed;
+      return Array.isArray(parsed) ? parsed : [];
     } catch (e) {
       console.error('Error reading roster from localStorage:', e);
-      return INITIAL_SAMPLE_ROSTER;
+      return [];
     }
   },
 
-  saveRoster(players) {
+  saveRoster(players, targetTeamId = null) {
     try {
-      localStorage.setItem(ROSTER_STORAGE_KEY, JSON.stringify(players));
+      const teamId = targetTeamId || this.getActiveTeamId();
+      const validation = validateRosterForSave(players, teamId);
+      if (!validation.valid) {
+        console.warn('Roster save validation filtered cross-team/invalid entries:', validation.errors);
+      }
+      localStorage.setItem(ROSTER_STORAGE_KEY, JSON.stringify(validation.sanitizedRoster));
+      return validation;
     } catch (e) {
       console.error('Error saving roster to localStorage:', e);
+      return { valid: false, blocked: true, sanitizedRoster: [], errors: [e.message], warnings: [] };
     }
   },
 
@@ -1078,10 +1114,14 @@ export const storageService = {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') map = parsed;
       }
+      const validation = validateRosterForSave(bundle.roster || [], teamId);
+      if (!validation.valid) {
+        console.warn(`Per-team cache validation filtered entries for "${teamId}":`, validation.errors);
+      }
       map[teamId] = {
         ...bundle,
         teamId,
-        roster: sanitizeRosterForTeam(bundle.roster || [], teamId, { stampTeamId: true }),
+        roster: validation.sanitizedRoster,
         updatedAt: bundle.updatedAt || new Date().toISOString()
       };
       localStorage.setItem(TEAM_BUNDLES_CACHE_KEY, JSON.stringify(map));

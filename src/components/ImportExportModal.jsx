@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { X, Download, Upload, FileText, FileSpreadsheet, RotateCcw, Check, AlertCircle } from 'lucide-react';
-import { storageService, INITIAL_SAMPLE_ROSTER } from '../services/storageService';
+import { X, Download, Upload, FileText, FileSpreadsheet, Check, AlertCircle } from 'lucide-react';
+import { storageService } from '../services/storageService';
 
 export default function ImportExportModal({ isOpen, onClose, onRosterUpdated }) {
   const [importText, setImportText] = useState('');
@@ -63,12 +63,6 @@ export default function ImportExportModal({ isOpen, onClose, onRosterUpdated }) 
     } else {
       setMessage({ type: 'error', text: res.error });
     }
-  };
-
-  const handleResetSample = () => {
-    storageService.saveRoster(INITIAL_SAMPLE_ROSTER);
-    onRosterUpdated(INITIAL_SAMPLE_ROSTER);
-    setMessage({ type: 'success', text: 'Restored Thunderbolts VC sample roster!' });
   };
 
   return (
@@ -153,11 +147,8 @@ export default function ImportExportModal({ isOpen, onClose, onRosterUpdated }) 
           </button>
         </div>
 
-        {/* Restore Demo Sample */}
-        <div style={{ borderTop: '1px solid var(--border-glass)', paddingTop: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <button className="btn btn-secondary btn-sm" onClick={handleResetSample}>
-            <RotateCcw size={14} /> Load Demo Squad (8 Players)
-          </button>
+        {/* Footer */}
+        <div style={{ borderTop: '1px solid var(--border-glass)', paddingTop: '1rem', display: 'flex', justifyContent: 'flex-end', alignItems: 'center' }}>
           <button className="btn btn-primary btn-sm" onClick={onClose}>
             Done
           </button>

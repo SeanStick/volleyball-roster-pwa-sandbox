@@ -23,6 +23,7 @@ import {
   onSnapshot
 } from 'firebase/firestore';
 import { DEFAULT_FIREBASE_CONFIG } from './firebaseConfig';
+import { validateRosterForSave } from './storageService';
 
 const FIREBASE_CONFIG_KEY = 'gostandoverthere_firebase_config_v1';
 const DEMO_USER_KEY = 'gostandoverthere_demo_auth_user_v1';
@@ -417,19 +418,18 @@ export const firebaseService = {
       let finalRoster = cleanRemote;
 
       if (hasIncomingRoster) {
-        const hasForeignPlayer = teamData.roster.some((p) => p && p.teamId && p.teamId !== teamId);
-        if (hasForeignPlayer && !teamData.authoritativeRoster) {
+        const rosterValidation = validateRosterForSave(teamData.roster, teamId, { skipCacheCrossCheck: true });
+        if (rosterValidation.blocked && !teamData.authoritativeRoster) {
           console.warn(
-            `Blocked cross-squad roster contamination attempt for team "${teamId}" (foreign teamId detected). Preserving cloud roster.`
+            `Blocked cross-squad roster write for team "${teamId}":`,
+            rosterValidation.errors
           );
           finalRoster = cleanRemote;
         } else {
-          const cleanIncoming = sanitizeList(teamData.roster);
+          const cleanIncoming = sanitizeList(rosterValidation.sanitizedRoster);
           if (teamData.authoritativeRoster || cleanRemote.length === 0) {
             finalRoster = cleanIncoming;
           } else {
-            // Only preserve remote players that are explicitly stamped for THIS teamId
-            // (never pull unstamped legacy ghosts back in if client explicitly synced)
             const incomingMap = new Map(cleanIncoming.map((p) => [p.id, p]));
             const remoteMap = new Map(cleanRemote.map((p) => [p.id, p]));
             const mergedMap = new Map();
@@ -562,6 +562,16 @@ export const firebaseService = {
    */
   async saveRosterPlayer(teamId, user, playerData, deviceId) {
     if (!teamId || !playerData) return { success: false, error: 'Team ID and player data required' };
+
+    // Strict cross-team ownership validation before touching Firestore
+    if (playerData.teamId && playerData.teamId !== teamId) {
+      const msg = `Blocked cross-team player save: "${playerData.name || playerData.id}" belongs to "${playerData.teamId}", not "${teamId}".`;
+      console.warn(msg);
+      return { success: false, error: msg };
+    }
+    if (!playerData.id || !String(playerData.name || '').trim()) {
+      return { success: false, error: 'Player ID and name are required.' };
+    }
 
     const db = this.getDbInstance();
     if (!db || !this.isConfigured()) {

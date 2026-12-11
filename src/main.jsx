@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App.jsx';
+import SimpleCoachApp from './components/SimpleCoachApp.jsx';
 import './styles/index.css';
 
 // Register Notification & Background Sync Service Worker
@@ -136,10 +137,33 @@ class AppErrorBoundary extends React.Component {
   }
 }
 
+function RootRouter() {
+  const [pathname, setPathname] = useState(() => window.location.pathname || '/');
+
+  useEffect(() => {
+    const handlePopState = () => setPathname(window.location.pathname || '/');
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const navigateTo = (targetPath) => {
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, '', targetPath);
+      setPathname(targetPath);
+    }
+  };
+
+  if (/^\/simple(\/|$)/i.test(pathname)) {
+    return <SimpleCoachApp onNavigateFullApp={() => navigateTo('/')} />;
+  }
+
+  return <App />;
+}
+
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <AppErrorBoundary>
-      <App />
+      <RootRouter />
     </AppErrorBoundary>
   </React.StrictMode>
 );

@@ -15,12 +15,16 @@ import {
   ArrowLeftRight,
   ArrowRight,
   X,
-  Bell
+  Bell,
+  BarChart3,
+  Undo2,
+  Trophy
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import VolleyballIcon from './icons/VolleyballIcon';
 import SimpleAnimatedCourt from './SimpleAnimatedCourt';
 import Smart62LiveBar from './Smart62LiveBar';
+import QuickPointModal from './QuickPointModal';
 import {
   storageService,
   sanitizeRosterForTeam,
@@ -94,6 +98,7 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
   const [user, setUser] = useState(null);
   const [subPopupsEnabled, setSubPopupsEnabled] = useState(true);
   const [subPopupData, setSubPopupData] = useState(null);
+  const [quickPointTeam, setQuickPointTeam] = useState(null); // 'us' | 'opponent' | null
 
   // Squad-switching isolation guards (prevents any cross-squad bleed during switches)
   const isSwitchingTeamRef = useRef(false);
@@ -430,25 +435,140 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
     applyRotation(nextRot, phase);
   };
 
-  // Fast-pace Side-Out / Point buttons
+  // Fast-pace Scoring with Full Rally Stat Tracking (matches main page pointHistory format!)
   const handlePointUs = () => {
-    const nextStats = { ...matchStats, ourScore: (matchStats?.ourScore || 0) + 1 };
-    if (phase === 'receive') {
-      const nextRot = rotation === 6 ? 1 : rotation + 1;
-      applyRotation(nextRot, 'serve', nextStats);
-    } else {
-      setMatchStats(nextStats);
-      persistState({ matchStats: nextStats });
-    }
+    setQuickPointTeam('us');
   };
 
   const handlePointOpp = () => {
-    const nextStats = { ...matchStats, opponentScore: (matchStats?.opponentScore || 0) + 1 };
-    const nextPhase = phase === 'serve' ? 'receive' : phase;
-    setMatchStats(nextStats);
-    setPhase(nextPhase);
-    persistState({ matchStats: nextStats, phase: nextPhase });
+    setQuickPointTeam('opponent');
   };
+
+  const handleConfirmQuickPoint = (pointDetails = {}) => {
+    const isUs = pointDetails.pointWonBy === 'us' || quickPointTeam === 'us';
+    const newPoint = {
+      id: `pt-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      pointWonBy: isUs ? 'us' : 'opponent',
+      rotation,
+      phase,
+      setNumber: matchStats?.setNumber || 1,
+      lineup: { ...lineup },
+      onCourtPlayerIds: Object.values(lineup || {}).filter(Boolean),
+      ...pointDetails
+    };
+
+    const nextStats = {
+      ...matchStats,
+      ourScore: isUs ? (matchStats?.ourScore || 0) + 1 : (matchStats?.ourScore || 0),
+      opponentScore: !isUs ? (matchStats?.opponentScore || 0) + 1 : (matchStats?.opponentScore || 0),
+      pointHistory: [...(matchStats?.pointHistory || []), newPoint]
+    };
+
+    if (isUs) {
+      if (phase === 'receive') {
+        const nextRot = rotation === 6 ? 1 : rotation + 1;
+        applyRotation(nextRot, 'serve', nextStats);
+      } else {
+        setMatchStats(nextStats);
+        persistState({ matchStats: nextStats });
+      }
+    } else {
+      const nextPhase = phase === 'serve' ? 'receive' : phase;
+      setMatchStats(nextStats);
+      setPhase(nextPhase);
+      persistState({ matchStats: nextStats, phase: nextPhase });
+    }
+  };
+
+  const handleUndoLastPoint = () => {
+    const hist = Array.isArray(matchStats?.pointHistory) ? matchStats.pointHistory : [];
+    if (hist.length === 0) return;
+    const last = hist[hist.length - 1];
+    const nextHist = hist.slice(0, -1);
+    const nextStats = {
+      ...matchStats,
+      ourScore: last.pointWonBy === 'us' ? Math.max(0, (matchStats?.ourScore || 0) - 1) : (matchStats?.ourScore || 0),
+      opponentScore: last.pointWonBy === 'opponent' ? Math.max(0, (matchStats?.opponentScore || 0) - 1) : (matchStats?.opponentScore || 0),
+      pointHistory: nextHist
+    };
+    setMatchStats(nextStats);
+    persistState({ matchStats: nextStats });
+    flashToast('Point Undone', `Removed last ${last.pointWonBy === 'us' ? 'US' : 'OPP'} rally from stats.`);
+  };
+
+  // Compute Live Match Stats from pointHistory (100% compatible with main Stats tab)
+  const simpleStatsSummary = useMemo(() => {
+    const pts = Array.isArray(matchStats?.pointHistory) ? matchStats.pointHistory : [];
+    let kills = 0;
+    let aces = 0;
+    let blocks = 0;
+    let oppErrors = 0;
+    let ourErrors = 0;
+    let oppKills = 0;
+    const playerMap = new Map();
+
+    const ensurePlayer = (id, name, number) => {
+      if (!id) return null;
+      if (!playerMap.has(id)) {
+        const live = roster.find((p) => p.id === id);
+        playerMap.set(id, {
+          id,
+          name: live?.name || name || 'Player',
+          number: live?.number ?? number ?? '?',
+          kills: 0,
+          aces: 0,
+          blocks: 0,
+          errors: 0
+        });
+      }
+      return playerMap.get(id);
+    };
+
+    pts.forEach((pt) => {
+      if (pt.pointWonBy === 'us') {
+        const t = (pt.earnedType || '').toLowerCase();
+        if (t === 'kill' || t === 'tip' || t === 'setter_dump') kills++;
+        else if (t === 'ace') aces++;
+        else if (t === 'block') blocks++;
+        else if (t.includes('error') || t === 'opponent_error') oppErrors++;
+
+        const rec = ensurePlayer(pt.earnedPlayerId, pt.earnedPlayerName, pt.earnedPlayerNumber);
+        if (rec) {
+          if (t === 'kill' || t === 'tip' || t === 'setter_dump') rec.kills++;
+          else if (t === 'ace') rec.aces++;
+          else if (t === 'block') rec.blocks++;
+        }
+      } else {
+        const errId = (pt.errorTypeId || '').toLowerCase();
+        if (errId === 'opponent_kill' || errId === 'opponent_ace' || errId === 'opponent_block') {
+          oppKills++;
+        } else if (errId) {
+          ourErrors++;
+        }
+        const rec = ensurePlayer(pt.errorPlayerId, pt.errorPlayerName, pt.errorPlayerNumber);
+        if (rec && errId && !errId.startsWith('opponent_')) {
+          rec.errors++;
+        }
+      }
+    });
+
+    const players = Array.from(playerMap.values()).sort(
+      (a, b) => (b.kills + b.aces + b.blocks) - (a.kills + a.aces + a.blocks)
+    );
+
+    return {
+      totalRallies: pts.length,
+      kills,
+      aces,
+      blocks,
+      oppErrors,
+      ourErrors,
+      oppKills,
+      players,
+      recent: [...pts].reverse().slice(0, 20)
+    };
+  }, [matchStats?.pointHistory, roster]);
 
   const handleSideOutButton = () => {
     if (phase === 'receive') {
@@ -726,6 +846,16 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
               Roster ({playableRoster.length}/{roster.length})
             </span>
           </button>
+          <button
+            type="button"
+            className={`simple-nav-tab ${activeView === 'stats' ? 'active' : ''}`}
+            onClick={() => setActiveView('stats')}
+          >
+            <BarChart3 size={16} />
+            <span>
+              Stats ({simpleStatsSummary.totalRallies})
+            </span>
+          </button>
         </nav>
 
         {/* ============================================================
@@ -735,9 +865,9 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
           <>
             {/* Compact Scoreboard + Rotation Command Strip */}
             <div className="simple-command-card">
-              {/* Mini Scoreboard */}
+              {/* Mini Scoreboard + Undo */}
               <div className="simple-score-box">
-                <button type="button" className="simple-score-btn us" onClick={handlePointUs}>
+                <button type="button" className="simple-score-btn us" onClick={handlePointUs} title="Log point for our team (with stat)">
                   +1 US
                 </button>
                 <div style={{ fontSize: '1.15rem', fontWeight: 900, padding: '0 0.4rem', letterSpacing: '0.03em' }}>
@@ -745,9 +875,28 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
                   <span style={{ color: '#64748b', margin: '0 0.3rem' }}>–</span>
                   <span style={{ color: '#fca5a5' }}>{matchStats?.opponentScore || 0}</span>
                 </div>
-                <button type="button" className="simple-score-btn opp" onClick={handlePointOpp}>
+                <button type="button" className="simple-score-btn opp" onClick={handlePointOpp} title="Log point for opponent (with error/stat)">
                   +1 OPP
                 </button>
+                {simpleStatsSummary.totalRallies > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleUndoLastPoint}
+                    style={{
+                      background: 'rgba(255,255,255,0.08)',
+                      border: '1px solid rgba(255,255,255,0.14)',
+                      borderRadius: '8px',
+                      padding: '0.38rem 0.48rem',
+                      color: '#cbd5e1',
+                      cursor: 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center'
+                    }}
+                    title="Undo last recorded point"
+                  >
+                    <Undo2 size={14} />
+                  </button>
+                )}
               </div>
 
               {/* R1–R6 Quick Pills + Direct Rotate Button */}
@@ -1354,7 +1503,207 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
             </div>
           </div>
         )}
+
+        {/* ============================================================
+            TAB 4: LIVE MATCH STATS & RALLY LOG (SYNCED WITH MAIN PAGE)
+            ============================================================ */}
+        {activeView === 'stats' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+            <div className="simple-command-card">
+              <div>
+                <h2 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 900, color: '#fff', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                  <Trophy size={18} color="#f59e0b" />
+                  <span>Live Match Stats (Set {matchStats?.setNumber || 1})</span>
+                </h2>
+                <p style={{ margin: '0.15rem 0 0', fontSize: '0.76rem', color: '#94a3b8' }}>
+                  US {matchStats?.ourScore || 0} – {matchStats?.opponentScore || 0} OPP • {simpleStatsSummary.totalRallies} rallies tracked (shared with Full App Stats)
+                </p>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                <button type="button" className="simple-score-btn us" onClick={handlePointUs}>
+                  +1 US
+                </button>
+                <button type="button" className="simple-score-btn opp" onClick={handlePointOpp}>
+                  +1 OPP
+                </button>
+                {simpleStatsSummary.totalRallies > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleUndoLastPoint}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.3rem',
+                      padding: '0.42rem 0.7rem',
+                      borderRadius: '9px',
+                      border: '1px solid rgba(255,255,255,0.14)',
+                      background: 'rgba(30,41,59,0.85)',
+                      color: '#cbd5e1',
+                      fontWeight: 800,
+                      fontSize: '0.78rem',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <Undo2 size={14} /> Undo Last
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Team Stat Totals */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))', gap: '0.55rem' }}>
+              {[
+                { label: 'Kills', value: simpleStatsSummary.kills, color: '#34d399', bg: 'rgba(16, 185, 129, 0.14)' },
+                { label: 'Aces', value: simpleStatsSummary.aces, color: '#38bdf8', bg: 'rgba(56, 189, 248, 0.14)' },
+                { label: 'Blocks', value: simpleStatsSummary.blocks, color: '#c084fc', bg: 'rgba(168, 85, 247, 0.14)' },
+                { label: 'Opp Errors', value: simpleStatsSummary.oppErrors, color: '#fcd34d', bg: 'rgba(245, 158, 11, 0.14)' },
+                { label: 'Our Errors', value: simpleStatsSummary.ourErrors, color: '#fca5a5', bg: 'rgba(239, 68, 68, 0.14)' }
+              ].map((s) => (
+                <div
+                  key={s.label}
+                  style={{
+                    background: s.bg,
+                    border: `1px solid ${s.color}44`,
+                    borderRadius: '13px',
+                    padding: '0.75rem',
+                    textAlign: 'center'
+                  }}
+                >
+                  <div style={{ fontSize: '1.6rem', fontWeight: 900, color: s.color, lineHeight: 1.1 }}>{s.value}</div>
+                  <div style={{ fontSize: '0.72rem', fontWeight: 800, color: '#e2e8f0', marginTop: '0.2rem', textTransform: 'uppercase' }}>
+                    {s.label}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Player Stat Breakdown */}
+            <div className="simple-command-card" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+              <div style={{ fontSize: '0.86rem', fontWeight: 900, color: '#f8fafc', marginBottom: '0.35rem' }}>
+                Player Breakdown
+              </div>
+              {simpleStatsSummary.players.length === 0 ? (
+                <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>
+                  Tap <strong>+1 US</strong> or <strong>+1 OPP</strong> to log kills, aces, blocks, and errors by player.
+                </div>
+              ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '0.5rem' }}>
+                  {simpleStatsSummary.players.map((pl) => (
+                    <div
+                      key={pl.id}
+                      style={{
+                        background: 'rgba(2, 6, 23, 0.55)',
+                        border: '1px solid rgba(255,255,255,0.08)',
+                        borderRadius: '11px',
+                        padding: '0.55rem 0.7rem',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '0.5rem'
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontWeight: 900, fontSize: '0.86rem', color: '#fff' }}>
+                          #{pl.number} {pl.name}
+                        </div>
+                        <div style={{ fontSize: '0.7rem', color: '#94a3b8', marginTop: '0.12rem' }}>
+                          <span style={{ color: '#34d399', fontWeight: 800 }}>{pl.kills}K</span> •{' '}
+                          <span style={{ color: '#38bdf8', fontWeight: 800 }}>{pl.aces}A</span> •{' '}
+                          <span style={{ color: '#c084fc', fontWeight: 800 }}>{pl.blocks}B</span> •{' '}
+                          <span style={{ color: '#fca5a5', fontWeight: 800 }}>{pl.errors}E</span>
+                        </div>
+                      </div>
+                      <span
+                        style={{
+                          fontSize: '0.78rem',
+                          fontWeight: 900,
+                          color: '#fcd34d',
+                          background: 'rgba(245,158,11,0.16)',
+                          padding: '2px 8px',
+                          borderRadius: '999px'
+                        }}
+                      >
+                        +{pl.kills + pl.aces + pl.blocks} pts
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Recent Rally Feed */}
+            <div className="simple-command-card" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
+              <div style={{ fontSize: '0.86rem', fontWeight: 900, color: '#f8fafc', marginBottom: '0.35rem' }}>
+                Recent Rallies
+              </div>
+              {simpleStatsSummary.recent.length === 0 ? (
+                <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>No rallies recorded yet this match.</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.38rem' }}>
+                  {simpleStatsSummary.recent.map((pt) => {
+                    const isUs = pt.pointWonBy === 'us';
+                    const label = isUs
+                      ? `${pt.earnedTypeName || pt.earnedType || 'Point Won'}${pt.earnedPlayerName ? ` — #${pt.earnedPlayerNumber ?? ''} ${pt.earnedPlayerName}` : ''}`
+                      : `${pt.errorTypeName || pt.errorTypeId || 'Opponent Point'}${pt.errorPlayerName ? ` — #${pt.errorPlayerNumber ?? ''} ${pt.errorPlayerName}` : ''}`;
+                    return (
+                      <div
+                        key={pt.id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '0.5rem',
+                          padding: '0.45rem 0.65rem',
+                          borderRadius: '9px',
+                          background: isUs ? 'rgba(16, 185, 129, 0.1)' : 'rgba(239, 68, 68, 0.1)',
+                          border: `1px solid ${isUs ? 'rgba(16, 185, 129, 0.3)' : 'rgba(239, 68, 68, 0.3)'}`,
+                          fontSize: '0.78rem'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                          <span
+                            style={{
+                              fontSize: '0.65rem',
+                              fontWeight: 900,
+                              padding: '2px 7px',
+                              borderRadius: '999px',
+                              background: isUs ? '#059669' : '#dc2626',
+                              color: '#fff'
+                            }}
+                          >
+                            {isUs ? 'US +1' : 'OPP +1'}
+                          </span>
+                          <span style={{ color: '#f8fafc', fontWeight: 700 }}>{label}</span>
+                        </div>
+                        <span style={{ fontSize: '0.7rem', color: '#94a3b8', fontWeight: 700, flexShrink: 0 }}>
+                          R{pt.rotation || 1} • {pt.phase === 'serve' ? 'Serve' : 'Recv'}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </main>
+
+      {/* Quick Point Stat Tracker Modal (exact same stat recording as main page) */}
+      <QuickPointModal
+        isOpen={Boolean(quickPointTeam)}
+        onClose={() => setQuickPointTeam(null)}
+        scoringTeam={quickPointTeam || 'us'}
+        onConfirmPoint={handleConfirmQuickPoint}
+        lineup={lineup}
+        roster={roster}
+        rotation={rotation}
+        phase={phase}
+        currentScore={{
+          ourScore: matchStats?.ourScore || 0,
+          opponentScore: matchStats?.opponentScore || 0,
+          setNumber: matchStats?.setNumber || 1
+        }}
+      />
 
       {/* ============================================================
           SIDELINE SUB CALL-OUT POP-UP MODAL (WHO IN, WHO OUT, WHAT THEY DO)

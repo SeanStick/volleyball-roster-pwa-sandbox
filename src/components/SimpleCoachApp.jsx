@@ -12,7 +12,10 @@ import {
   Check,
   RefreshCw,
   SlidersHorizontal,
-  ArrowLeftRight
+  ArrowLeftRight,
+  ArrowRight,
+  X,
+  Bell
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import VolleyballIcon from './icons/VolleyballIcon';
@@ -24,7 +27,7 @@ import {
   INITIAL_MATCH_STATS
 } from '../services/storageService';
 import { firebaseService } from '../services/firebaseService';
-import { isPlayerPlayable } from '../services/volleyballRules';
+import { isPlayerPlayable, rotateLineupClockwise } from '../services/volleyballRules';
 import {
   autoAssign62Roles,
   buildFull62RotationPlan,
@@ -89,6 +92,8 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
   const [copiedSheet, setCopiedSheet] = useState(false);
   const [toast, setToast] = useState(null);
   const [user, setUser] = useState(null);
+  const [subPopupsEnabled, setSubPopupsEnabled] = useState(true);
+  const [subPopupData, setSubPopupData] = useState(null);
 
   const flashToast = useCallback((title, message) => {
     setToast({ title, message });
@@ -232,14 +237,21 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
   const unavailableRoster = useMemo(() => roster.filter((p) => !isPlayerPlayable(p)), [roster]);
   const currentStep = useMemo(() => getSmart62RotationStep(smart62Plan, rotation, roster), [smart62Plan, rotation, roster]);
 
-  // Apply a rotation jump or clockwise advance with Smart 6-2 Auto-Subs
+  // Apply a rotation jump or clockwise advance with Smart 6-2 Auto-Subs + Sub Pop-Up Alert
   const applyRotation = useCallback(
     (targetRot, nextPhaseOverride = null, statsOverride = null) => {
       const effectivePhase = nextPhaseOverride || phase;
       const effectiveStats = statsOverride || matchStats;
 
+      // Ensure we always have a valid 6-2 plan even if storage had an empty/stale one
+      let activePlan = smart62Plan;
+      if (!activePlan?.enabled || !Array.isArray(activePlan.rotations) || activePlan.rotations.length !== 6) {
+        activePlan = buildFull62RotationPlan(roster, autoAssign62Roles(roster, { serveState: effectivePhase }));
+        setSmart62Plan(activePlan);
+      }
+
       const transition = computeSmart62Transition({
-        plan: smart62Plan,
+        plan: activePlan,
         targetRotation: targetRot,
         currentLineup: lineup,
         roster,
@@ -249,8 +261,13 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
       });
 
       if (transition) {
+        const effectivePlan = transition.repairedPlan || activePlan;
+        if (transition.repairedPlan) {
+          setSmart62Plan(transition.repairedPlan);
+        }
+
         const nextSubHist =
-          smart62Plan?.config?.autoExecute && transition.newHistoryEntries.length > 0
+          effectivePlan?.config?.autoExecute && transition.newHistoryEntries.length > 0
             ? [...transition.newHistoryEntries, ...subHistory]
             : subHistory;
 
@@ -264,14 +281,30 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
         setSubHistory(nextSubHist);
         if (statsOverride) setMatchStats(statsOverride);
 
-        if (transition.appliedSubs.length > 0) {
+        // Pop up loud, clear Sideline Sub Alert whenever subs or Libero exchanges happen!
+        const subsToAnnounce = transition.appliedSubs.length > 0
+          ? transition.appliedSubs
+          : (transition.step?.subs || []);
+
+        if (subsToAnnounce.length > 0) {
+          if (subPopupsEnabled) {
+            setSubPopupData({
+              rotation: targetRot,
+              phase: effectivePhase,
+              headline: transition.step?.headline || `Rotation ${targetRot} Substitutions`,
+              subs: subsToAnnounce,
+              serverPlayer: transition.step?.serverPlayer || null,
+              activeSetterPlayer: transition.step?.activeSetterPlayer || null
+            });
+          }
           flashToast(
-            `R${targetRot} Auto-Sub Applied`,
-            transition.appliedSubs.map((s) => s.writtenLine).join(' • ')
+            `R${targetRot} Sub Alert`,
+            subsToAnnounce.map((s) => s.writtenLine).join(' • ')
           );
         }
 
         persistState({
+          smart62Plan: effectivePlan,
           lineup: transition.nextLineup,
           rotation: targetRot,
           phase: effectivePhase,
@@ -280,10 +313,29 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
           subHistory: nextSubHist,
           matchStats: effectiveStats
         });
+      } else {
+        // Fallback: never let Rotate silently fail!
+        const nextLineup = rotateLineupClockwise(lineup);
+        setLineup(nextLineup);
+        setRotation(targetRot);
+        setPhase(effectivePhase);
+        if (statsOverride) setMatchStats(statsOverride);
+        persistState({
+          lineup: nextLineup,
+          rotation: targetRot,
+          phase: effectivePhase,
+          matchStats: effectiveStats
+        });
       }
     },
-    [smart62Plan, lineup, roster, subHistory, maxSubs, phase, matchStats, liberoServingRotation, persistState, flashToast]
+    [smart62Plan, lineup, roster, subHistory, maxSubs, phase, matchStats, liberoServingRotation, subPopupsEnabled, persistState, flashToast]
   );
+
+  // Direct clockwise rotation (always rotates forward 1 step!)
+  const handleRotateNext = () => {
+    const nextRot = rotation === 6 ? 1 : rotation + 1;
+    applyRotation(nextRot, phase);
+  };
 
   // Fast-pace Side-Out / Point buttons
   const handlePointUs = () => {
@@ -605,7 +657,7 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
                 </button>
               </div>
 
-              {/* R1–R6 Quick Pills */}
+              {/* R1–R6 Quick Pills + Direct Rotate Button */}
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem', flexWrap: 'wrap' }}>
                 {[1, 2, 3, 4, 5, 6].map((rNum) => (
                   <button
@@ -626,6 +678,27 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
                     R{rNum}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  onClick={handleRotateNext}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.25rem',
+                    padding: '0.4rem 0.65rem',
+                    borderRadius: '9px',
+                    border: '1px solid rgba(245, 158, 11, 0.55)',
+                    background: 'rgba(245, 158, 11, 0.16)',
+                    color: '#fcd34d',
+                    fontWeight: 900,
+                    fontSize: '0.8rem',
+                    cursor: 'pointer'
+                  }}
+                  title="Rotate Clockwise to Next Rotation"
+                >
+                  <RotateCw size={14} />
+                  <span>Next</span>
+                </button>
               </div>
 
               {/* Serve / Receive Toggle + Side-Out Rotate */}
@@ -699,6 +772,28 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
                 >
                   <RotateCw size={14} />
                   <span>{phase === 'receive' ? 'Side-Out & Rotate' : 'Switch to Receive'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSubPopupsEnabled((v) => !v)}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.28rem',
+                    padding: '0.42rem 0.62rem',
+                    borderRadius: '9px',
+                    border: `1px solid ${subPopupsEnabled ? '#f59e0b' : 'rgba(255,255,255,0.14)'}`,
+                    background: subPopupsEnabled ? 'rgba(245, 158, 11, 0.2)' : 'rgba(30, 41, 59, 0.8)',
+                    color: subPopupsEnabled ? '#fcd34d' : '#94a3b8',
+                    fontWeight: 800,
+                    fontSize: '0.74rem',
+                    cursor: 'pointer'
+                  }}
+                  title="Toggle loud Sideline Sub Pop-Up Alerts on rotation"
+                >
+                  <Bell size={13} />
+                  <span>Sub Pop-Up: {subPopupsEnabled ? 'ON' : 'OFF'}</span>
                 </button>
               </div>
             </div>
@@ -1167,6 +1262,304 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
           </div>
         )}
       </main>
+
+      {/* ============================================================
+          SIDELINE SUB CALL-OUT POP-UP MODAL (WHO IN, WHO OUT, WHAT THEY DO)
+          ============================================================ */}
+      {subPopupData && (
+        <div
+          onClick={() => setSubPopupData(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 1400,
+            background: 'rgba(2, 6, 23, 0.84)',
+            backdropFilter: 'blur(8px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '1rem'
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: '560px',
+              maxHeight: '90vh',
+              overflowY: 'auto',
+              background: '#0b1120',
+              border: '2px solid #f59e0b',
+              borderRadius: '20px',
+              boxShadow: '0 24px 60px rgba(245, 158, 11, 0.35)',
+              overflow: 'hidden',
+              color: '#f8fafc'
+            }}
+          >
+            {/* Modal Header */}
+            <div
+              style={{
+                background: 'linear-gradient(135deg, rgba(245, 158, 11, 0.28), rgba(15, 23, 42, 0.96))',
+                borderBottom: '1px solid rgba(245, 158, 11, 0.35)',
+                padding: '1rem 1.25rem',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.75rem'
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.7rem' }}>
+                <div
+                  style={{
+                    width: 44,
+                    height: 44,
+                    borderRadius: '12px',
+                    background: 'linear-gradient(135deg, #f59e0b, #ea580c)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    boxShadow: '0 4px 14px rgba(245, 158, 11, 0.45)',
+                    flexShrink: 0
+                  }}
+                >
+                  <ArrowLeftRight size={22} color="#fff" />
+                </div>
+                <div>
+                  <div style={{ fontSize: '1.15rem', fontWeight: 900, color: '#fef3c7' }}>
+                    ROTATION R{subPopupData.rotation} — SUB ALERT!
+                  </div>
+                  <div style={{ fontSize: '0.78rem', color: '#fcd34d', fontWeight: 700 }}>
+                    {subPopupData.headline} • Send {subPopupData.subs.length === 1 ? 'this player' : `these ${subPopupData.subs.length} players`} in now
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setSubPopupData(null)}
+                style={{
+                  background: 'rgba(255,255,255,0.1)',
+                  border: 'none',
+                  borderRadius: '9px',
+                  padding: '0.45rem',
+                  color: '#cbd5e1',
+                  cursor: 'pointer'
+                }}
+                aria-label="Close"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {/* Sub Cards List */}
+            <div style={{ padding: '1rem 1.25rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+              {subPopupData.subs.map((sub) => {
+                const isLib = Boolean(sub.isLiberoExchange);
+                const roleInstruction =
+                  sub.whatTheyAreDoing ||
+                  sub.reason ||
+                  `Enters Zone ${sub.zoneNum} to play ${sub.incomingPlayer?.position || 'assigned role'}.`;
+
+                return (
+                  <div
+                    key={sub.id}
+                    style={{
+                      background: isLib
+                        ? 'rgba(168, 85, 247, 0.12)'
+                        : 'rgba(16, 185, 129, 0.1)',
+                      border: `1.5px solid ${isLib ? 'rgba(168, 85, 247, 0.55)' : 'rgba(16, 185, 129, 0.5)'}`,
+                      borderRadius: '14px',
+                      padding: '0.85rem',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.65rem'
+                    }}
+                  >
+                    {/* Badge Row */}
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+                      <span
+                        style={{
+                          fontSize: '0.68rem',
+                          fontWeight: 900,
+                          textTransform: 'uppercase',
+                          padding: '3px 9px',
+                          borderRadius: '999px',
+                          background: isLib ? '#7c3aed' : '#059669',
+                          color: '#ffffff'
+                        }}
+                      >
+                        {isLib ? 'FREE LIBERO EXCHANGE (NO SUB USED)' : sub.badge || 'TEAM SUB'}
+                      </span>
+                      <span style={{ fontSize: '0.76rem', fontWeight: 900, color: '#cbd5e1' }}>
+                        Zone {sub.zoneNum} ({sub.zoneName || `Z${sub.zoneNum}`})
+                      </span>
+                    </div>
+
+                    {/* Visual IN -> OUT Exchange */}
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr auto 1fr', alignItems: 'center', gap: '0.6rem' }}>
+                      {/* INCOMING PLAYER */}
+                      <div
+                        style={{
+                          background: 'rgba(16, 185, 129, 0.16)',
+                          border: '1.5px solid #10b981',
+                          borderRadius: '12px',
+                          padding: '0.6rem 0.5rem',
+                          textAlign: 'center',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'center'
+                        }}
+                      >
+                        <span style={{ fontSize: '0.62rem', fontWeight: 900, color: '#34d399', textTransform: 'uppercase' }}>
+                          GOING IN
+                        </span>
+                        <div
+                          style={{
+                            width: 44,
+                            height: 44,
+                            borderRadius: '50%',
+                            background: isLib ? '#7c3aed' : '#10b981',
+                            color: '#fff',
+                            fontWeight: 900,
+                            fontSize: '1.15rem',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            margin: '0.3rem 0',
+                            boxShadow: '0 4px 12px rgba(16, 185, 129, 0.35)'
+                          }}
+                        >
+                          #{sub.incomingPlayer?.number ?? '?'}
+                        </div>
+                        <div style={{ fontWeight: 900, fontSize: '0.92rem', color: '#fff' }}>
+                          {sub.incomingPlayer?.name || 'Incoming Player'}
+                        </div>
+                        <div style={{ fontSize: '0.7rem', color: '#a7f3d0', fontWeight: 700 }}>
+                          {sub.incomingPlayer?.position || ''}
+                        </div>
+                      </div>
+
+                      {/* ARROW */}
+                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.15rem' }}>
+                        <span style={{ fontSize: '0.65rem', fontWeight: 900, color: '#fbbf24' }}>FOR</span>
+                        <ArrowRight size={22} color="#f59e0b" />
+                      </div>
+
+                      {/* OUTGOING PLAYER */}
+                      <div
+                        style={{
+                          background: 'rgba(239, 68, 68, 0.14)',
+                          border: '1.5px solid rgba(239, 68, 68, 0.5)',
+                          borderRadius: '12px',
+                          padding: '0.6rem 0.5rem',
+                          textAlign: 'center',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'center'
+                        }}
+                      >
+                        <span style={{ fontSize: '0.62rem', fontWeight: 900, color: '#f87171', textTransform: 'uppercase' }}>
+                          COMING OUT
+                        </span>
+                        <div
+                          style={{
+                            width: 44,
+                            height: 44,
+                            borderRadius: '50%',
+                            background: '#ef4444',
+                            color: '#fff',
+                            fontWeight: 900,
+                            fontSize: '1.15rem',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            margin: '0.3rem 0',
+                            boxShadow: '0 4px 12px rgba(239, 68, 68, 0.35)'
+                          }}
+                        >
+                          #{sub.outgoingPlayer?.number ?? '?'}
+                        </div>
+                        <div style={{ fontWeight: 900, fontSize: '0.92rem', color: '#fff' }}>
+                          {sub.outgoingPlayer?.name || 'Outgoing Player'}
+                        </div>
+                        <div style={{ fontSize: '0.7rem', color: '#fecaca', fontWeight: 700 }}>
+                          {sub.outgoingPlayer?.position || ''}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* WHAT THEY ARE DOING */}
+                    <div
+                      style={{
+                        background: 'rgba(15, 23, 42, 0.85)',
+                        border: '1px solid rgba(255, 255, 255, 0.1)',
+                        borderRadius: '10px',
+                        padding: '0.55rem 0.75rem',
+                        fontSize: '0.82rem',
+                        color: '#f8fafc',
+                        lineHeight: 1.45
+                      }}
+                    >
+                      <strong style={{ color: '#38bdf8' }}>What they're doing: </strong>
+                      {roleInstruction}
+                    </div>
+                  </div>
+                );
+              })}
+
+              {/* Quick Serve & Setter Reminder */}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '0.5rem',
+                  flexWrap: 'wrap',
+                  fontSize: '0.78rem',
+                  color: '#cbd5e1',
+                  background: 'rgba(30, 41, 59, 0.65)',
+                  borderRadius: '10px',
+                  padding: '0.55rem 0.8rem'
+                }}
+              >
+                <span>
+                  🏐 <strong>Server:</strong> {formatPlayerTag(subPopupData.serverPlayer)}
+                </span>
+                <span>
+                  🎯 <strong>Back-Row Setter:</strong> {formatPlayerTag(subPopupData.activeSetterPlayer)}
+                </span>
+              </div>
+            </div>
+
+            {/* Big Thumb-Friendly Confirm Button */}
+            <div style={{ padding: '0.85rem 1.25rem 1.1rem', borderTop: '1px solid rgba(255,255,255,0.08)' }}>
+              <button
+                type="button"
+                onClick={() => setSubPopupData(null)}
+                style={{
+                  width: '100%',
+                  padding: '0.8rem 1rem',
+                  borderRadius: '12px',
+                  border: 'none',
+                  background: 'linear-gradient(135deg, #10b981, #059669)',
+                  color: '#ffffff',
+                  fontWeight: 900,
+                  fontSize: '1rem',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '0.5rem',
+                  boxShadow: '0 6px 20px rgba(16, 185, 129, 0.4)'
+                }}
+              >
+                <CheckCircle2 size={20} />
+                <span>Got It — Subs Sent In!</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

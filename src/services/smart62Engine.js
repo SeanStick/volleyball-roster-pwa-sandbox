@@ -271,18 +271,23 @@ function describeZoneSub(zoneKey, outPlayer, inPlayer, config, isLiberoExchange)
   let category = 'sub';
   let badge = 'SUB';
   let reason = '6-2 tactical substitution';
+  let whatTheyAreDoing = `Enters Zone ${zoneNum} (${zoneName}) to play ${inPlayer?.position || 'their assigned 6-2 role'}.`;
 
   if (isLiberoExchange) {
     if (isLiberoPlayer(outPlayer)) {
       category = 'libero_exit';
       badge = 'LIBERO OUT';
       reason = `Rule 19.3.1: Libero exits front row (Z${zoneNum}); Middle returns`;
+      whatTheyAreDoing = `Returns to Front Row (Zone ${zoneNum}) to block middle and run quick attacks — Libero must exit the front row (Free Exchange).`;
     } else {
       category = 'libero_enter';
       badge = zoneKey === 'pos1' ? 'LIBERO SERVE' : 'LIBERO IN';
       reason = zoneKey === 'pos1'
         ? `Free Libero exchange to serve in Z1`
         : `Free Libero back-row defense exchange in Z${zoneNum}`;
+      whatTheyAreDoing = zoneKey === 'pos1'
+        ? `Enters Zone 1 (Right Back) to SERVE, then anchors back-row passing & defense (Free Libero Exchange).`
+        : `Enters Zone ${zoneNum} (${zoneName}) to anchor back-row serve-receive and defense (Free Libero Exchange).`;
     }
   } else if (
     (inPlayer?.id === roles.rsForS1 || inPlayer?.id === roles.rsForS2) &&
@@ -291,6 +296,7 @@ function describeZoneSub(zoneKey, outPlayer, inPlayer, config, isLiberoExchange)
     category = 'double_sub_rs';
     badge = '6-2 RS IN';
     reason = `Setter rotated to front row (Z${zoneNum}) — Right Side hitter enters for 3-hitter attack`;
+    whatTheyAreDoing = `Enters Front Row (Zone ${zoneNum}) as Right Side Hitter & Blocker — transitions to the right pin so you keep 3 front-row attackers.`;
   } else if (
     (inPlayer?.id === roles.s1 || inPlayer?.id === roles.s2) &&
     (outPlayer?.id === roles.rsForS1 || outPlayer?.id === roles.rsForS2)
@@ -298,14 +304,21 @@ function describeZoneSub(zoneKey, outPlayer, inPlayer, config, isLiberoExchange)
     category = 'double_sub_setter';
     badge = '6-2 SETTER IN';
     reason = `Fresh Setter enters back row (Z${zoneNum}) to run the 6-2 offense`;
+    whatTheyAreDoing = zoneKey === 'pos1'
+      ? `Enters Zone 1 (Right Back) as Back-Row Setter — takes the serve / penetrates to the net to set all 3 front-row hitters.`
+      : `Enters Back Row (Zone ${zoneNum}) as Back-Row Setter — penetrates to the net to run the 6-2 offense.`;
   } else if (inPlayer?.id === roles.ds) {
     category = 'ds_in';
     badge = 'DS IN';
     reason = `Defensive Specialist enters back row (Z${zoneNum})`;
+    whatTheyAreDoing = zoneKey === 'pos1'
+      ? `Enters Zone 1 (Right Back) as Defensive Specialist — serves and covers back-row serve-receive & digging.`
+      : `Enters Back Row (Zone ${zoneNum}) as Defensive Specialist — strengthens serve-receive and back-row defense.`;
   } else if (outPlayer?.id === roles.ds) {
     category = 'oh_reentry';
     badge = 'OH RETURNS';
     reason = `Outside Hitter re-enters for front row (Z${zoneNum})`;
+    whatTheyAreDoing = `Re-enters Front Row (Zone ${zoneNum}) as Outside Hitter to attack the left pin and block at the net.`;
   }
 
   const writtenLine = `${formatPlayerTag(inPlayer)} IN for ${formatPlayerTag(outPlayer)} (Z${zoneNum})`;
@@ -323,6 +336,7 @@ function describeZoneSub(zoneKey, outPlayer, inPlayer, config, isLiberoExchange)
     category,
     badge,
     reason,
+    whatTheyAreDoing,
     writtenLine
   };
 }
@@ -571,7 +585,8 @@ export function computeSmart62Transition({
   roster = [],
   subHistory = [],
   maxSubs = 12,
-  matchStats = null
+  matchStats = null,
+  _reconciled = false
 }) {
   const step = getSmart62RotationStep(plan, targetRotation, roster);
   if (!step) return null;
@@ -580,19 +595,26 @@ export function computeSmart62Transition({
   const validIds = new Set((roster || []).filter(isPlayerAvailable).map((p) => p.id));
   const targetLineup = { ...step.lineup };
   const hasMissing = ALL_ZONES.some((zk) => targetLineup[zk] && !validIds.has(targetLineup[zk]));
-  if (hasMissing) {
-    // Plan is stale or contains an injured/inactive player; rebuild cleanly on the fly!
+  if (hasMissing && !_reconciled) {
+    // Plan is stale or contains an injured/inactive player; rebuild cleanly ONCE without risking infinite recursion!
     const reconciled = reconcileSmart62PlanWithRoster(plan, roster);
-    if (reconciled?.updatedPlan) {
-      return computeSmart62Transition({
-        plan: reconciled.updatedPlan,
-        targetRotation,
-        currentLineup,
-        roster,
-        subHistory,
-        maxSubs,
-        matchStats
-      });
+    const repairedPlan =
+      reconciled?.changed && reconciled.updatedPlan
+        ? reconciled.updatedPlan
+        : buildFull62RotationPlan(roster, autoAssign62Roles(roster, { serveState: plan?.config?.serveState || 'receive' }));
+
+    const result = computeSmart62Transition({
+      plan: repairedPlan,
+      targetRotation,
+      currentLineup,
+      roster,
+      subHistory,
+      maxSubs,
+      matchStats,
+      _reconciled: true
+    });
+    if (result) {
+      return { ...result, repairedPlan };
     }
     return null;
   }

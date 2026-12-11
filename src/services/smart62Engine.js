@@ -89,12 +89,12 @@ export function autoAssign62Roles(roster = [], options = {}) {
   const isMBSec = (p) => secPosLower(p).includes('middle');
   const isDS = (p) => posLower(p).includes('defensive');
   const isDSSec = (p) => secPosLower(p).includes('defensive');
+  const isLibSec = (p) => secPosLower(p).includes('libero');
 
-  // 1. Libero (picked first so Libero is never accidentally placed in a front-row slot)
-  const libero = pick((p) => isLiberoPlayer(p));
+  // 1. Libero (primary Libero first; fall back to secondaryPosition Libero only if needed)
+  const libero = pick((p) => isLiberoPlayer(p)) || pick((p) => isLibSec(p));
 
-  // 2. Two Setters (S1, S2)
-  // If preferredServerId is a Setter, make them S1
+  // 2. Two Setters (S1, S2) — uses primary Setters first, then secondaryPosition Setters, then RS
   let s1 = null;
   if (options.preferredServerId) {
     const pref = pool.find((p) => p.id === options.preferredServerId && !used.has(p.id) && !isLiberoPlayer(p));
@@ -108,21 +108,20 @@ export function autoAssign62Roles(roster = [], options = {}) {
   }
   const s2 = pickRole(isSetter, isSetterSec) || pickRole(isRS, isRSSec) || pick((p) => !isLiberoPlayer(p));
 
-  // 3. Two Outside Hitters (OH1, OH2)
-  const oh1 = pickRole(isOH, isOHSec) || pick((p) => !isLiberoPlayer(p));
-  const oh2 = pickRole(isOH, isOHSec) || pick((p) => !isLiberoPlayer(p));
+  // 3. Two Outside Hitters (OH1, OH2) — primary OH first, then secondaryPosition OH, then RS
+  const oh1 = pickRole(isOH, isOHSec) || pickRole(isRS, isRSSec) || pick((p) => !isLiberoPlayer(p));
+  const oh2 = pickRole(isOH, isOHSec) || pickRole(isRS, isRSSec) || pick((p) => !isLiberoPlayer(p));
 
-  // 4. Two Middle Blockers (MB1, MB2)
+  // 4. Two Middle Blockers (MB1, MB2) — primary MB first, then secondaryPosition MB
   const mb1 = pickRole(isMB, isMBSec) || pick((p) => !isLiberoPlayer(p));
   const mb2 = pickRole(isMB, isMBSec) || pick((p) => !isLiberoPlayer(p));
 
-  // 5. Right Side / Opposite Hitter sub pair for classic 6-2 double-subs (optional if roster has >= 8)
-  // rsForS2 starts in Front Row (Zone 4) while S1 sets from Back Row (Zone 1).
-  // rsForS1 subs in when S1 rotates to Front Row (Zone 4) while S2 enters Back Row (Zone 1).
-  const rsForS2 = pickRole(isRS, isRSSec) || null;
-  const rsForS1 = pickRole(isRS, isRSSec) || null;
+  // 5. Right Side / Opposite Hitter sub pair for classic 6-2 double-subs (uses primary RS,
+  //    secondaryPosition RS, or spare pin hitters so double-subs stay strong even with mixed rosters)
+  const rsForS2 = pickRole(isRS, isRSSec) || pickRole(isOH, isOHSec) || null;
+  const rsForS1 = pickRole(isRS, isRSSec) || pickRole(isOH, isOHSec) || null;
 
-  // 6. Optional Defensive Specialist (DS) for back-row OH coverage
+  // 6. Optional Defensive Specialist (DS) for back-row OH coverage (primary DS or secondary DS)
   const ds = pickRole(isDS, isDSSec) || null;
 
   const useDoubleSub = Boolean(rsForS2 && rsForS1);
@@ -713,7 +712,7 @@ export function reconcileSmart62PlanWithRoster(plan, roster = []) {
     return { changed: false, removedPlayers: [], updatedPlan: plan };
   }
 
-  // Helper to pick best unused active player matching preferred position
+  // Helper to pick best unused active player: Primary Position -> Secondary Position -> Starter -> Any Active
   const pickReplacement = (preferredPositions = [], allowLibero = false) => {
     const candidates = playable.filter((p) => {
       if (usedIds.has(p.id)) return false;
@@ -722,12 +721,14 @@ export function reconcileSmart62PlanWithRoster(plan, roster = []) {
     });
     if (candidates.length === 0) return null;
 
-    const matchPos = (p, list) =>
-      list.some((kw) => posLower(p).includes(kw) || secPosLower(p).includes(kw));
+    const matchPrimary = (p, list) => list.some((kw) => posLower(p).includes(kw));
+    const matchSecondary = (p, list) => list.some((kw) => secPosLower(p).includes(kw));
 
     const best =
-      candidates.find((p) => p.isStarter && matchPos(p, preferredPositions)) ||
-      candidates.find((p) => matchPos(p, preferredPositions)) ||
+      candidates.find((p) => p.isStarter && matchPrimary(p, preferredPositions)) ||
+      candidates.find((p) => matchPrimary(p, preferredPositions)) ||
+      candidates.find((p) => p.isStarter && matchSecondary(p, preferredPositions)) ||
+      candidates.find((p) => matchSecondary(p, preferredPositions)) ||
       candidates.find((p) => p.isStarter) ||
       candidates[0];
 
@@ -853,12 +854,17 @@ export function reconcileLineupWithPlayableRoster(lineup = {}, roster = [], libe
       return true;
     });
 
-    // Prefer same position as removed player, then starter, then any active bench player
-    const samePos = removed?.position
-      ? benchCandidates.find((p) => p.position === removed.position)
+    // Prefer primary position match -> secondary position match -> starter -> any active bench player
+    const targetPosLower = (removed?.position || '').toLowerCase();
+    const samePrimaryPos = targetPosLower
+      ? benchCandidates.find((p) => posLower(p) === targetPosLower)
+      : null;
+    const sameSecondaryPos = targetPosLower
+      ? benchCandidates.find((p) => secPosLower(p) === targetPosLower || secPosLower(p).includes(targetPosLower))
       : null;
     const replacement =
-      samePos ||
+      samePrimaryPos ||
+      sameSecondaryPos ||
       benchCandidates.find((p) => p.isStarter) ||
       benchCandidates[0] ||
       null;

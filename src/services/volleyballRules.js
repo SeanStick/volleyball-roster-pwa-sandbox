@@ -588,11 +588,24 @@ export function generate62LineupForServeState(rosterPool = [], serveState = 'ser
   }
   rosterPool = activePool;
 
-  const setters = rosterPool.filter(p => p.position === 'Setter');
-  const outsides = rosterPool.filter(p => p.position === 'Outside Hitter');
-  const middles = rosterPool.filter(p => p.position === 'Middle Blocker');
-  const opposites = rosterPool.filter(p => p.position === 'Opposite Hitter' || p.position === 'Right Side');
-  const liberos = rosterPool.filter(p => p.position === 'Libero' || p.isLibero || p.position === 'Defensive Specialist');
+  // Build tiered role lists: Primary position first, then Secondary position (for better 6-2 fit!)
+  const hasPrim = (p, kws) => kws.some(kw => (p.position || '').toLowerCase().includes(kw));
+  const hasSec = (p, kws) => kws.some(kw => (p.secondaryPosition || '').toLowerCase().includes(kw));
+  const rankByRole = (kws) => [
+    ...rosterPool.filter(p => p.isStarter && hasPrim(p, kws)),
+    ...rosterPool.filter(p => !p.isStarter && hasPrim(p, kws)),
+    ...rosterPool.filter(p => p.isStarter && !hasPrim(p, kws) && hasSec(p, kws)),
+    ...rosterPool.filter(p => !p.isStarter && !hasPrim(p, kws) && hasSec(p, kws))
+  ];
+
+  const setters = rankByRole(['setter']);
+  const outsides = rankByRole(['outside']);
+  const middles = rankByRole(['middle']);
+  const opposites = rankByRole(['opposite', 'right side']);
+  const liberos = [
+    ...rosterPool.filter(p => p.position === 'Libero' || p.isLibero),
+    ...rosterPool.filter(p => !(p.position === 'Libero' || p.isLibero) && (hasPrim(p, ['defensive']) || hasSec(p, ['libero', 'defensive'])))
+  ];
   const starters = rosterPool.filter(p => p.isStarter);
 
   // Determine Designated First Server / S1
@@ -607,8 +620,8 @@ export function generate62LineupForServeState(rosterPool = [], serveState = 'ser
     firstServer = setters[0] || starters[0] || rosterPool[0];
   }
 
-  // Resolve S1 and S2 (Setter / Right Side Pair)
-  const s1 = (firstServer?.position === 'Setter')
+  // Resolve S1 and S2 (Setter / Right Side Pair, leveraging secondary positions if needed)
+  const s1 = (firstServer && (hasPrim(firstServer, ['setter']) || hasSec(firstServer, ['setter'])))
     ? firstServer
     : (setters[0] || starters[0] || rosterPool[0]);
 
@@ -619,13 +632,15 @@ export function generate62LineupForServeState(rosterPool = [], serveState = 'ser
 
   // Resolve Outsides (OH1 and OH2)
   const availableOH = outsides.filter(p => p.id !== s1?.id && p.id !== s2?.id);
-  const oh1 = availableOH[0] || starters.find(p => p.id !== s1?.id && p.id !== s2?.id) || rosterPool[1];
-  const oh2 = availableOH[1] || starters.find(p => p.id !== s1?.id && p.id !== s2?.id && p.id !== oh1?.id) || rosterPool[2];
+  const oh1 = availableOH[0] || opposites.find(p => p.id !== s1?.id && p.id !== s2?.id) || starters.find(p => p.id !== s1?.id && p.id !== s2?.id) || rosterPool.find(p => p.id !== s1?.id && p.id !== s2?.id) || null;
+  const oh2 = availableOH.find(p => p.id !== oh1?.id) || opposites.find(p => p.id !== s1?.id && p.id !== s2?.id && p.id !== oh1?.id) || starters.find(p => p.id !== s1?.id && p.id !== s2?.id && p.id !== oh1?.id) || rosterPool.find(p => p.id !== s1?.id && p.id !== s2?.id && p.id !== oh1?.id) || null;
 
   // Resolve Middles (MB1 and MB2 / Libero)
-  const availableMB = middles.filter(p => p.id !== s1?.id && p.id !== s2?.id && p.id !== oh1?.id && p.id !== oh2?.id);
-  const mb1 = availableMB[0] || starters.find(p => p.id !== s1?.id && p.id !== s2?.id && p.id !== oh1?.id && p.id !== oh2?.id) || rosterPool[3];
-  const mb2OrLibero = liberos[0] || availableMB[1] || rosterPool[4];
+  const usedIds = new Set([s1?.id, s2?.id, oh1?.id, oh2?.id].filter(Boolean));
+  const availableMB = middles.filter(p => !usedIds.has(p.id));
+  const mb1 = availableMB[0] || starters.find(p => !usedIds.has(p.id)) || rosterPool.find(p => !usedIds.has(p.id)) || null;
+  if (mb1?.id) usedIds.add(mb1.id);
+  const mb2OrLibero = liberos.find(p => !usedIds.has(p.id)) || availableMB.find(p => !usedIds.has(p.id)) || rosterPool.find(p => !usedIds.has(p.id)) || null;
 
   // Base Rotation 1 Lineup
   const baseLineup = {
@@ -722,18 +737,26 @@ export function detect62SubstitutionOpportunities(
 
   const getPlayer = (id) => roster.find(p => p.id === id);
 
-  // 1. Classic 6-2 Setter / Right Side Sub Opportunity
+  // 1. Classic 6-2 Setter / Right Side Sub Opportunity (uses Primary + Secondary positions!)
   // When a setter rotates to the front row (Zone 4), sub in an attacking Right Side in front row and fresh Setter in back row (Zone 1)
   const z4Player = getPlayer(currentLineup.pos4);
   const z1Player = getPlayer(currentLineup.pos1);
+  const isSetterAny = (p) => Boolean(p && ((p.position || '').toLowerCase().includes('setter') || (p.secondaryPosition || '').toLowerCase().includes('setter')));
+  const isRSPrimary = (p) => Boolean(p && ((p.position || '').toLowerCase().includes('opposite') || (p.position || '').toLowerCase().includes('right side')));
+  const isRSSec = (p) => Boolean(p && ((p.secondaryPosition || '').toLowerCase().includes('opposite') || (p.secondaryPosition || '').toLowerCase().includes('right side')));
 
-  if (z4Player && z4Player.position === 'Setter') {
-    const benchRS = benchPlayers.find(p => p.position === 'Opposite Hitter' || p.position === 'Right Side');
-    const benchSetter = benchPlayers.find(p => p.position === 'Setter');
+  if (z4Player && isSetterAny(z4Player)) {
+    const benchRS =
+      benchPlayers.find(isRSPrimary) ||
+      benchPlayers.find(isRSSec);
+    const benchSetter =
+      benchPlayers.find(p => (p.position || '').toLowerCase().includes('setter')) ||
+      benchPlayers.find(p => (p.secondaryPosition || '').toLowerCase().includes('setter'));
 
     if (benchRS) {
       const legality = checkSubstitutionLegality(benchRS, 'pos4', currentLineup, subHistory, options);
       if (legality.isLegal) {
+        const viaSec = !isRSPrimary(benchRS);
         recommendations.push({
           id: `rec-62-rs-${benchRS.id}-${z4Player.id}`,
           priority: 'high',
@@ -745,16 +768,17 @@ export function detect62SubstitutionOpportunities(
           rotation,
           phase,
           isLiberoExchange: false,
-          title: `6-2 Front-Row Hitter Sub: #${benchRS.number} ${benchRS.name}`,
+          title: `6-2 Front-Row Hitter Sub: #${benchRS.number} ${benchRS.name}${viaSec ? ' (2nd Pos)' : ''}`,
           description: `Sub in Right Side attacker #${benchRS.number} ${benchRS.name} for Setter #${z4Player.number} ${z4Player.name} in Zone 4 to maximize front-row attacking power.`,
           ruleNote: 'Standard 6-2 offensive substitution (USAV 15.6).'
         });
       }
     }
 
-    if (benchSetter && z1Player && (z1Player.position === 'Opposite Hitter' || z1Player.position === 'Right Side')) {
+    if (benchSetter && z1Player && (isRSPrimary(z1Player) || isRSSec(z1Player))) {
       const legality = checkSubstitutionLegality(benchSetter, 'pos1', currentLineup, subHistory, options);
       if (legality.isLegal) {
+        const viaSec = !(benchSetter.position || '').toLowerCase().includes('setter');
         recommendations.push({
           id: `rec-62-setter-${benchSetter.id}-${z1Player.id}`,
           priority: 'high',
@@ -766,7 +790,7 @@ export function detect62SubstitutionOpportunities(
           rotation,
           phase,
           isLiberoExchange: false,
-          title: `6-2 Back-Row Setter Sub: #${benchSetter.number} ${benchSetter.name}`,
+          title: `6-2 Back-Row Setter Sub: #${benchSetter.number} ${benchSetter.name}${viaSec ? ' (2nd Pos)' : ''}`,
           description: `Sub in Setter #${benchSetter.number} ${benchSetter.name} for #${z1Player.number} ${z1Player.name} in Zone 1 to run the 6-2 offense from the back row.`,
           ruleNote: 'Standard 6-2 offensive substitution (USAV 15.6).'
         });

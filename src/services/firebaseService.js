@@ -380,8 +380,11 @@ export const firebaseService = {
         }
       };
 
-      // Smart Collaborative Roster Merge: prevents overwriting when two coaches edit players concurrently
-      // while strictly rejecting cross-squad bleed and deduplicating player IDs.
+      // Smart Collaborative Roster Protection:
+      // 1. If teamData.roster is NOT provided (e.g. score/rotation/matchState/timeout sync),
+      //    NEVER touch or merge the cloud roster — preserve existingData.roster untouched!
+      // 2. If teamData.roster IS provided, reject ANY foreign-stamped players (p.teamId !== teamId).
+      //    If the incoming list contains foreign players from another squad, refuse to contaminate!
       const remoteDeletedIds = new Set(existingData.deletedPlayerIds || []);
       if (teamData.deletedPlayerId) remoteDeletedIds.add(teamData.deletedPlayerId);
       if (Array.isArray(teamData.deletedPlayerIds)) {
@@ -409,35 +412,59 @@ export const firebaseService = {
         return Array.from(map.values());
       };
 
-      const cleanIncoming = sanitizeList(teamData.roster || []);
       const cleanRemote = sanitizeList(existingData.roster || []);
-      let finalRoster = cleanIncoming;
+      const hasIncomingRoster = Array.isArray(teamData.roster);
+      let finalRoster = cleanRemote;
 
-      if (!teamData.authoritativeRoster && cleanRemote.length > 0 && Array.isArray(teamData.roster)) {
-        const incomingMap = new Map(cleanIncoming.map((p) => [p.id, p]));
-        const remoteMap = new Map(cleanRemote.map((p) => [p.id, p]));
-        const mergedMap = new Map();
+      if (hasIncomingRoster) {
+        const hasForeignPlayer = teamData.roster.some((p) => p && p.teamId && p.teamId !== teamId);
+        if (hasForeignPlayer && !teamData.authoritativeRoster) {
+          console.warn(
+            `Blocked cross-squad roster contamination attempt for team "${teamId}" (foreign teamId detected). Preserving cloud roster.`
+          );
+          finalRoster = cleanRemote;
+        } else {
+          const cleanIncoming = sanitizeList(teamData.roster);
+          if (teamData.authoritativeRoster || cleanRemote.length === 0) {
+            finalRoster = cleanIncoming;
+          } else {
+            // Only preserve remote players that are explicitly stamped for THIS teamId
+            // (never pull unstamped legacy ghosts back in if client explicitly synced)
+            const incomingMap = new Map(cleanIncoming.map((p) => [p.id, p]));
+            const remoteMap = new Map(cleanRemote.map((p) => [p.id, p]));
+            const mergedMap = new Map();
 
-        // 1. Add incoming players (resolving by updatedAt timestamp if both modified the same player)
-        cleanIncoming.forEach((player) => {
-          const remoteP = remoteMap.get(player.id);
-          if (remoteP && remoteP.updatedAt && player.updatedAt) {
-            if (new Date(remoteP.updatedAt).getTime() > new Date(player.updatedAt).getTime()) {
-              mergedMap.set(remoteP.id, remoteP);
-              return;
-            }
+            cleanIncoming.forEach((player) => {
+              const remoteP = remoteMap.get(player.id);
+              if (remoteP && remoteP.updatedAt && player.updatedAt) {
+                if (new Date(remoteP.updatedAt).getTime() > new Date(player.updatedAt).getTime()) {
+                  mergedMap.set(remoteP.id, remoteP);
+                  return;
+                }
+              }
+              mergedMap.set(player.id, player);
+            });
+
+            // Only preserve a remote player not in incoming if it was added very recently (< 2 min) by ANOTHER device
+            cleanRemote.forEach((remoteP) => {
+              if (!incomingMap.has(remoteP.id) && !mergedMap.has(remoteP.id)) {
+                const remoteUpdatedMs = remoteP.updatedAt ? new Date(remoteP.updatedAt).getTime() : 0;
+                const isRecentCoCoachAdd =
+                  remoteP.teamId === teamId &&
+                  remoteUpdatedMs > 0 &&
+                  Date.now() - remoteUpdatedMs < 120000 &&
+                  existingData.updatedByDeviceId &&
+                  deviceId &&
+                  existingData.updatedByDeviceId !== deviceId;
+                if (isRecentCoCoachAdd) {
+                  mergedMap.set(remoteP.id, remoteP);
+                }
+              }
+            });
+
+            finalRoster = Array.from(mergedMap.values());
           }
-          mergedMap.set(player.id, player);
-        });
-
-        // 2. Preserve any same-squad player added by a co-coach that this client had not yet loaded
-        cleanRemote.forEach((remoteP) => {
-          if (!incomingMap.has(remoteP.id) && !mergedMap.has(remoteP.id)) {
-            mergedMap.set(remoteP.id, remoteP);
-          }
-        });
-
-        finalRoster = Array.from(mergedMap.values());
+        }
       }
 
       const payload = {

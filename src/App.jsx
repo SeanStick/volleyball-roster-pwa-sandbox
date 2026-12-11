@@ -419,13 +419,14 @@ export default function App() {
 
     const activeTeamObj = teams.find(t => t.id === targetTeamId);
     const now = new Date().toISOString();
+    const hasExplicitRosterUpdate = bundleOverrides.roster !== undefined;
     const cleanRoster = sanitizeRosterForTeam(
-      bundleOverrides.roster !== undefined ? bundleOverrides.roster : roster,
+      hasExplicitRosterUpdate ? bundleOverrides.roster : roster,
       targetTeamId,
       { stampTeamId: true }
     );
 
-    const fullBundle = {
+    const localCacheBundle = {
       teamId: targetTeamId,
       shareCode: activeTeamObj?.shareCode || '',
       ownerId: activeTeamObj?.ownerId || user.uid,
@@ -456,10 +457,18 @@ export default function App() {
       roster: cleanRoster
     };
 
-    storageService.saveTeamBundleCache(targetTeamId, fullBundle);
+    storageService.saveTeamBundleCache(targetTeamId, localCacheBundle);
+
+    // CRITICAL ISOLATION RULE:
+    // Only send `roster` to Firestore when a roster edit explicitly happened (bundleOverrides.roster).
+    // Routine score/rotation/timeout/matchState syncs omit `roster` so cloud roster is NEVER merged or touched!
+    const cloudPayload = { ...localCacheBundle };
+    if (!hasExplicitRosterUpdate) {
+      delete cloudPayload.roster;
+    }
 
     setSyncStatus('syncing');
-    firebaseService.syncFullTeamToCloud(user.uid, fullBundle, user, currentDeviceId).then((res) => {
+    firebaseService.syncFullTeamToCloud(user.uid, cloudPayload, user, currentDeviceId).then((res) => {
       if (res.success) {
         setSyncStatus('synced');
         setLastSyncTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
@@ -591,8 +600,8 @@ export default function App() {
                 ).catch(() => {});
               }
             }
-          } else {
-            // True first-time user login: upload initial team bundle to cloud
+          } else if (res.success && Array.isArray(res.teams) && res.teams.length === 0) {
+            // True first-time user login (confirmed 0 teams in cloud): upload initial team bundle
             const currentBundle = storageService.getFullTeamBundle(activeTeamId);
             await firebaseService.syncFullTeamToCloud(currentUser.uid, currentBundle, currentUser, currentDeviceId);
           }
@@ -1174,7 +1183,12 @@ export default function App() {
       return;
     }
 
-    performCloudAutoSync(fullBundle);
+    // Never upload `roster` from debounced background auto-sync — every roster mutation
+    // already syncs explicitly via saveRosterPlayer / deleteRosterPlayer / syncCloudImmediately({ roster }).
+    // This makes cross-squad roster merging during switches mathematically impossible!
+    const cloudAutoBundle = { ...fullBundle };
+    delete cloudAutoBundle.roster;
+    performCloudAutoSync(cloudAutoBundle);
   }, [
     roster,
     teamSettings,
@@ -1482,15 +1496,11 @@ export default function App() {
     }
 
     try {
-      // 2. Snapshot & persist the outgoing squad cleanly under its OWN teamId BEFORE changing activeTeamId!
+      // 2. Snapshot & persist the outgoing squad cleanly to local per-team cache BEFORE changing activeTeamId.
+      // Do NOT fire an unawaited background roster upload during a switch — all edits already synced immediately.
       if (outgoingTeamId && loadedRosterTeamIdRef.current === outgoingTeamId) {
         const outgoingBundle = buildLiveOutgoingBundle(outgoingTeamId);
         storageService.saveTeamBundleCache(outgoingTeamId, outgoingBundle);
-        if (user?.uid) {
-          firebaseService
-            .syncFullTeamToCloud(user.uid, outgoingBundle, user, currentDeviceId)
-            .catch(() => {});
-        }
       }
 
       // 3. Fetch target squad data from Cloud BEFORE updating activeTeamId (with per-team local cache fallback)
@@ -1542,15 +1552,10 @@ export default function App() {
     }
 
     try {
-      // Save outgoing squad first so nothing is lost
+      // Save outgoing squad to local per-team cache first so nothing is lost (no racing cloud write)
       if (outgoingTeamId && loadedRosterTeamIdRef.current === outgoingTeamId) {
         const outgoingBundle = buildLiveOutgoingBundle(outgoingTeamId);
         storageService.saveTeamBundleCache(outgoingTeamId, outgoingBundle);
-        if (user?.uid) {
-          firebaseService
-            .syncFullTeamToCloud(user.uid, outgoingBundle, user, currentDeviceId)
-            .catch(() => {});
-        }
       }
 
       const newTeamId = newTeamPayload.id || `team-${Date.now()}`;

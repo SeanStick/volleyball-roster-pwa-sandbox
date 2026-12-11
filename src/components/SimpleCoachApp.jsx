@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Zap,
   RotateCw,
@@ -95,6 +95,12 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
   const [subPopupsEnabled, setSubPopupsEnabled] = useState(true);
   const [subPopupData, setSubPopupData] = useState(null);
 
+  // Squad-switching isolation guards (prevents any cross-squad bleed during switches)
+  const isSwitchingTeamRef = useRef(false);
+  const loadedTeamIdRef = useRef(activeTeamId);
+  const switchSeqRef = useRef(0);
+  const deviceIdRef = useRef(`simple-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+
   const flashToast = useCallback((title, message) => {
     setToast({ title, message });
     setTimeout(() => setToast(null), 3600);
@@ -108,10 +114,20 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
     };
   }, []);
 
-  // Persist matchState + per-squad cache whenever key court state changes
+  // Persist matchState + per-squad cache whenever key court state changes (strictly isolated by teamId)
   const persistState = useCallback(
     (overrides = {}) => {
-      const nextRoster = overrides.roster ?? roster;
+      const targetId = overrides.teamId || activeTeamId;
+      if (!targetId || isSwitchingTeamRef.current || loadedTeamIdRef.current !== targetId) {
+        return;
+      }
+
+      const hasExplicitRosterUpdate = overrides.roster !== undefined;
+      const nextRoster = sanitizeRosterForTeam(
+        hasExplicitRosterUpdate ? overrides.roster : roster,
+        targetId,
+        { stampTeamId: true }
+      );
       const nextPlan = overrides.smart62Plan ?? smart62Plan;
       const nextLineup = overrides.lineup ?? lineup;
       const nextRot = overrides.rotation ?? rotation;
@@ -137,29 +153,34 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
       storageService.saveRoster(nextRoster);
       storageService.saveMatchState(ms);
       storageService.saveMatchStats(nextStats);
-      storageService.saveTeamBundleCache(activeTeamId, {
-        ...storageService.getFullTeamBundle(activeTeamId),
-        teamId: activeTeamId,
+
+      const existingCache = storageService.getTeamBundleCache(targetId) || {};
+      const updatedBundle = {
+        ...existingCache,
+        teamId: targetId,
         teamSettings,
         roster: nextRoster,
         matchState: ms,
         matchStats: nextStats,
         updatedAt: new Date().toISOString()
-      });
+      };
+      storageService.saveTeamBundleCache(targetId, updatedBundle);
 
-      if (user?.uid && activeTeamId) {
+      if (user?.uid && targetId) {
+        // Only send `roster` to Firestore when a roster status edit actually happened;
+        // score/rotation taps omit `roster` so cloud roster is NEVER merged or touched!
+        const cloudPayload = {
+          teamId: targetId,
+          teamSettings,
+          matchState: ms,
+          matchStats: nextStats,
+          updatedAt: updatedBundle.updatedAt
+        };
+        if (hasExplicitRosterUpdate) {
+          cloudPayload.roster = nextRoster;
+        }
         firebaseService
-          .syncFullTeamToCloud(
-            user.uid,
-            {
-              ...storageService.getFullTeamBundle(activeTeamId),
-              teamId: activeTeamId,
-              roster: nextRoster,
-              matchState: ms,
-              matchStats: nextStats
-            },
-            user
-          )
+          .syncFullTeamToCloud(user.uid, cloudPayload, user, deviceIdRef.current)
           .catch(() => {});
       }
     },
@@ -180,57 +201,129 @@ export default function SimpleCoachApp({ onNavigateFullApp }) {
     ]
   );
 
-  // Switch Squad cleanly using per-squad cache
+  // Switch Squad cleanly with strict isolation locks & Cloud-first hydration
   const handleSwitchSquad = async (targetTeamId) => {
     if (!targetTeamId || targetTeamId === activeTeamId) return;
-    persistState();
 
-    let bundle = storageService.getTeamBundleCache(targetTeamId);
-    if (!bundle && user?.uid) {
-      const res = await firebaseService.fetchTeamDataFromCloud(user.uid, targetTeamId);
-      if (res.success && res.data) bundle = res.data;
+    const seq = ++switchSeqRef.current;
+    const outgoingId = activeTeamId;
+    isSwitchingTeamRef.current = true;
+
+    try {
+      // 1. Snapshot outgoing squad locally ONLY (never fire a racing cloud roster write on switch!)
+      if (outgoingId && loadedTeamIdRef.current === outgoingId) {
+        const cleanOutRoster = sanitizeRosterForTeam(roster, outgoingId, { stampTeamId: true });
+        const outMatchState = {
+          lineup,
+          startingLineup: smart62Plan?.startingLineup || lineup,
+          rotation,
+          phase,
+          liberoExchanges,
+          liberoServingRotation,
+          subHistory,
+          maxSubs,
+          enforcePositionLock: false,
+          smart62Plan
+        };
+        const existingOutCache = storageService.getTeamBundleCache(outgoingId) || {};
+        storageService.saveTeamBundleCache(outgoingId, {
+          ...existingOutCache,
+          teamId: outgoingId,
+          teamSettings,
+          roster: cleanOutRoster,
+          matchState: outMatchState,
+          matchStats,
+          updatedAt: new Date().toISOString()
+        });
+      }
+
+      // 2. Fetch fresh target squad from Cloud FIRST when signed in; fallback to isolated per-team cache
+      let bundle = null;
+      if (user?.uid) {
+        const res = await firebaseService.fetchTeamDataFromCloud(user.uid, targetTeamId);
+        if (seq !== switchSeqRef.current) return; // Superseded by newer click
+        if (res.success && res.data) {
+          bundle = res.data;
+        }
+      }
+      if (!bundle) {
+        bundle = storageService.getTeamBundleCache(targetTeamId) || { teamId: targetTeamId, roster: [] };
+      }
+
+      const teamMeta = teams.find((t) => t.id === targetTeamId);
+      const nextRoster = sanitizeRosterForTeam(bundle?.roster || [], targetTeamId, { stampTeamId: true });
+      const nextSettings = bundle?.teamSettings || {
+        teamName: teamMeta?.teamName || 'Squad',
+        season: teamMeta?.season || '2026',
+        primaryColor: teamMeta?.primaryColor || '#ff6b35',
+        secondaryColor: teamMeta?.secondaryColor || '#1e3a8a',
+        liberoColor: teamMeta?.liberoColor || '#8b5cf6'
+      };
+      const nextRot = bundle?.matchState?.rotation || 1;
+      const nextPhase = bundle?.matchState?.phase || 'receive';
+      const nextStats = bundle?.matchStats || { ...INITIAL_MATCH_STATS };
+      const nextSubHist = Array.isArray(bundle?.matchState?.subHistory) ? bundle.matchState.subHistory : [];
+
+      let nextPlan;
+      if (bundle?.matchState?.smart62Plan?.enabled) {
+        const rec = reconcileSmart62PlanWithRoster(bundle.matchState.smart62Plan, nextRoster);
+        nextPlan = rec?.updatedPlan || bundle.matchState.smart62Plan;
+      } else {
+        nextPlan = buildFull62RotationPlan(nextRoster, autoAssign62Roles(nextRoster, { serveState: nextPhase }));
+      }
+
+      const step = getSmart62RotationStep(nextPlan, nextRot, nextRoster);
+      const nextLineup = step?.lineup || nextPlan.startingLineup;
+      const nextExchanges = step?.liberoExchanges || {};
+      const nextMatchState = {
+        lineup: nextLineup,
+        startingLineup: nextPlan.startingLineup,
+        rotation: nextRot,
+        phase: nextPhase,
+        liberoExchanges: nextExchanges,
+        liberoServingRotation: nextPlan.liberoServingRotation ?? null,
+        subHistory: nextSubHist,
+        maxSubs,
+        enforcePositionLock: false,
+        smart62Plan: nextPlan
+      };
+
+      // 3. Update active local storage + per-team cache atomically for target squad
+      loadedTeamIdRef.current = targetTeamId;
+      storageService.setActiveTeamId(targetTeamId);
+      storageService.saveTeamSettings(nextSettings);
+      storageService.saveRoster(nextRoster);
+      storageService.saveMatchState(nextMatchState);
+      storageService.saveMatchStats(nextStats);
+      storageService.saveTeamBundleCache(targetTeamId, {
+        ...bundle,
+        teamId: targetTeamId,
+        teamSettings: nextSettings,
+        roster: nextRoster,
+        matchState: nextMatchState,
+        matchStats: nextStats,
+        updatedAt: bundle?.updatedAt || new Date().toISOString()
+      });
+
+      // 4. Apply all React state updates together
+      setActiveTeamId(targetTeamId);
+      setTeamSettings(nextSettings);
+      setRoster(nextRoster);
+      setSmart62Plan(nextPlan);
+      setRotation(nextRot);
+      setPhase(nextPhase);
+      setLineup(nextLineup);
+      setLiberoExchanges(nextExchanges);
+      setLiberoServingRotation(nextPlan.liberoServingRotation ?? null);
+      setSubHistory(nextSubHist);
+      setMatchStats(nextStats);
+      setSubPopupData(null);
+      flashToast('Squad Switched', `Loaded ${nextSettings.teamName} (${nextRoster.filter(isPlayerPlayable).length} active players)`);
+    } finally {
+      if (seq === switchSeqRef.current) {
+        isSwitchingTeamRef.current = false;
+      }
     }
-
-    const teamMeta = teams.find((t) => t.id === targetTeamId);
-    const nextRoster = sanitizeRosterForTeam(bundle?.roster || [], targetTeamId, { stampTeamId: true });
-    const nextSettings = bundle?.teamSettings || {
-      teamName: teamMeta?.teamName || 'Squad',
-      season: teamMeta?.season || '2026',
-      primaryColor: teamMeta?.primaryColor || '#ff6b35',
-      secondaryColor: teamMeta?.secondaryColor || '#1e3a8a',
-      liberoColor: teamMeta?.liberoColor || '#8b5cf6'
-    };
-    const nextRot = bundle?.matchState?.rotation || 1;
-    const nextPhase = bundle?.matchState?.phase || 'receive';
-
-    let nextPlan;
-    if (bundle?.matchState?.smart62Plan?.enabled) {
-      const rec = reconcileSmart62PlanWithRoster(bundle.matchState.smart62Plan, nextRoster);
-      nextPlan = rec?.updatedPlan || bundle.matchState.smart62Plan;
-    } else {
-      nextPlan = buildFull62RotationPlan(nextRoster, autoAssign62Roles(nextRoster, { serveState: nextPhase }));
-    }
-
-    const step = getSmart62RotationStep(nextPlan, nextRot, nextRoster);
-    const nextLineup = step?.lineup || nextPlan.startingLineup;
-    const nextExchanges = step?.liberoExchanges || {};
-
-    storageService.setActiveTeamId(targetTeamId);
-    storageService.saveTeamSettings(nextSettings);
-    storageService.saveRoster(nextRoster);
-
-    setActiveTeamId(targetTeamId);
-    setTeamSettings(nextSettings);
-    setRoster(nextRoster);
-    setSmart62Plan(nextPlan);
-    setRotation(nextRot);
-    setPhase(nextPhase);
-    setLineup(nextLineup);
-    setLiberoExchanges(nextExchanges);
-    setLiberoServingRotation(nextPlan.liberoServingRotation ?? null);
-    setSubHistory(bundle?.matchState?.subHistory || []);
-    setMatchStats(bundle?.matchStats || INITIAL_MATCH_STATS);
-    flashToast('Squad Switched', `Loaded ${nextSettings.teamName} (${nextRoster.filter(isPlayerPlayable).length} active players)`);
   };
 
   const playableRoster = useMemo(() => roster.filter(isPlayerPlayable), [roster]);

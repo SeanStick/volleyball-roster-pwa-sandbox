@@ -1106,12 +1106,37 @@ export const storageService = {
   },
 
   getFullTeamBundle(teamId = null) {
-    const targetId = teamId || this.getActiveTeamId();
-    // If requesting a non-active teamId, read from isolated per-team cache rather than active global keys!
-    if (teamId && teamId !== this.getActiveTeamId()) {
+    const activeId = this.getActiveTeamId();
+    const targetId = teamId || activeId;
+
+    // CRITICAL ISOLATION RULE:
+    // If requesting a NON-ACTIVE teamId, NEVER fall through to global active localStorage keys!
+    // Doing so would copy the active squad's roster and stamp it with the other squad's teamId.
+    if (teamId && teamId !== activeId) {
       const cached = this.getTeamBundleCache(teamId);
-      if (cached) return cached;
+      if (cached) {
+        return {
+          ...cached,
+          teamId: targetId,
+          roster: sanitizeRosterForTeam(cached.roster || [], targetId, { stampTeamId: true })
+        };
+      }
+      return {
+        teamId: targetId,
+        teamSettings: {},
+        roster: [],
+        matchState: null,
+        matchStats: { ...INITIAL_MATCH_STATS },
+        matchHistory: [],
+        daySchedule: DEFAULT_DAY_SCHEDULE,
+        savedLineups: [],
+        practicePlan: [],
+        savedPracticePlans: [],
+        favoriteDrills: this.getFavoriteDrills(),
+        updatedAt: new Date().toISOString()
+      };
     }
+
     return {
       teamId: targetId,
       teamSettings: this.getTeamSettings(),
